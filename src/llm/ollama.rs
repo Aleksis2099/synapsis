@@ -9,9 +9,13 @@ use super::{
     new_call_id, prepare_history, sse,
 };
 
-fn to_wire(m: &Message) -> Value {
+pub(super) fn to_wire(m: &Message) -> Value {
     match m.role {
         Role::System => json!({"role": "system", "content": m.content}),
+        Role::User if !m.images.is_empty() => {
+            let images: Vec<String> = super::image_data(m).into_iter().map(|(_, d)| d).collect();
+            json!({"role": "user", "content": m.content, "images": images})
+        }
         Role::User | Role::Notice | Role::Shell => json!({"role": "user", "content": m.content}),
         Role::Assistant => {
             let mut v = json!({"role": "assistant", "content": m.content});

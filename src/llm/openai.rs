@@ -20,9 +20,16 @@ fn auth(c: &Client, mut rb: RequestBuilder) -> RequestBuilder {
     rb
 }
 
-fn to_wire(m: &Message) -> Value {
+pub(super) fn to_wire(m: &Message) -> Value {
     match m.role {
         Role::System => json!({"role": "system", "content": m.content}),
+        Role::User if !m.images.is_empty() => {
+            let mut parts = vec![json!({"type": "text", "text": m.content})];
+            for (mime, data) in super::image_data(m) {
+                parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{data}")}}));
+            }
+            json!({"role": "user", "content": parts})
+        }
         Role::User | Role::Notice | Role::Shell => json!({"role": "user", "content": m.content}),
         Role::Assistant => {
             let mut v = json!({"role": "assistant", "content": m.content});

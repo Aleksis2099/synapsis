@@ -3,6 +3,7 @@ mod app;
 mod clipboard;
 mod config;
 mod connect;
+mod images;
 mod input;
 mod llm;
 mod markdown;
@@ -242,6 +243,35 @@ mod live_tests {
         assert_eq!(done.message.tool_calls.first().map(|c| c.name.as_str()), Some("read_file"));
         let args: serde_json::Value = serde_json::from_str(&done.message.tool_calls[0].arguments).unwrap();
         assert!(args["path"].as_str().unwrap().contains("Cargo.toml"));
+    }
+
+    /// TEST_IMAGE=/ruta.png cargo test image_to_ollama -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn image_to_ollama() {
+        use crate::config::{ProviderConfig, ProviderKind};
+        let path = std::env::var("TEST_IMAGE").expect("TEST_IMAGE");
+        let stored = crate::images::store_file(std::path::Path::new(&path)).unwrap();
+        for (kind, url) in [(ProviderKind::Ollama, "http://localhost:11434"), (ProviderKind::Openai, "http://localhost:11434/v1")] {
+            let mut p: ProviderConfig = toml::from_str("name='o'\nkind='ollama'").unwrap();
+            p.kind = kind;
+            p.base_url = url.into();
+            let c = Client::new(p);
+            let mut m = Message::user("[Imagen #1] ¿Qué texto y qué figura de color hay en la imagen? Responde en una línea.");
+            m.images = vec![stored.to_string_lossy().to_string()];
+            let req = ChatRequest {
+                model: std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into()),
+                system: None,
+                messages: vec![m],
+                tools: vec![],
+            };
+            let on = |_e: StreamEvent| {};
+            let done = c.stream(&req, &on).await.unwrap();
+            println!("{url}: {}", done.message.content.trim());
+            let t = done.message.content.to_lowercase();
+            assert!(t.contains("42") && (t.contains("roj") || t.contains("red")), "{t}");
+        }
+        let _ = std::fs::remove_file(stored);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::agent::{self, AppEvent, Approval, RunCtx, RunEvent};
 use crate::clipboard;
+use crate::images;
 use crate::config::{Config, Mode, State};
 use crate::connect::{self, Connect};
 use crate::input::Input;
@@ -55,6 +56,7 @@ pub enum Hit {
     SudoSubmit,
     SlashItem(usize),
     MentionItem(usize),
+    OpenImage(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,6 +146,41 @@ pub enum Drag {
     Scrollbar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelArea {
+    Messages,
+    Input,
+}
+
+/// Text selected with the mouse. Points are (line, column) in the content, not
+/// on screen, so the selection survives scrolling: message lines for
+/// `Messages`, visual rows of the input for `Input`.
+#[derive(Clone, Copy, Debug)]
+pub struct Selection {
+    pub area: SelArea,
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+    pub dragging: bool,
+    pub moved: bool,
+}
+
+impl Selection {
+    /// (start, end) in reading order; `end` is inclusive.
+    pub fn range(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+    /// Columns of `line` that are selected, as [c0, c1); None if outside.
+    pub fn cols(&self, line: usize) -> Option<(usize, usize)> {
+        let (a, b) = self.range();
+        if line < a.0 || line > b.0 {
+            return None;
+        }
+        let c0 = if line == a.0 { a.1 } else { 0 };
+        let c1 = if line == b.0 { b.1 + 1 } else { usize::MAX };
+        Some((c0, c1))
+    }
+}
+
 pub struct App {
     pub cfg: Config,
     pub state: State,
@@ -157,6 +194,11 @@ pub struct App {
     pub hits: Vec<(Rect, Hit)>,
     pub hover: Option<(u16, u16)>,
     pub drag: Option<Drag>,
+    pub selection: Option<Selection>,
+    /// A click on a message that waits for mouse-up (it may become a selection).
+    pending_click: Option<Hit>,
+    /// Images pasted into the input, numbered by position: `[Imagen #1]` is the first.
+    pub pending_images: Vec<String>,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub sidebar_scroll: usize,
@@ -245,6 +287,9 @@ impl App {
             hits: Vec::new(),
             hover: None,
             drag: None,
+            selection: None,
+            pending_click: None,
+            pending_images: Vec::new(),
             sidebar_scroll: 0,
             sidebar_page: 0,
             status: None,
@@ -509,7 +554,25 @@ impl App {
         self.sidebar_scroll = 0;
     }
 
+    fn open_image(&mut self, path: &str) {
+        if !std::path::Path::new(path).exists() {
+            self.set_status("La imagen ya no existe", true);
+            return;
+        }
+        let ok = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        if !ok {
+            self.set_status(format!("No se pudo abrir (xdg-open): {path}"), true);
+        }
+    }
+
     pub fn select(&mut self, idx: usize) {
+        self.selection = None;
         if idx < self.sessions.len() {
             self.current = idx;
             let s = self.cur_mut();
@@ -651,15 +714,36 @@ impl App {
         self.input.push_history(text.clone());
         self.input.clear();
         let tags = mentions::find(&content, &self.cwd);
+        // Pasted images whose `[Imagen #N]` is still in the text.
+        let mut imgs: Vec<String> = std::mem::take(&mut self.pending_images)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| content.contains(&images::placeholder(i + 1)))
+            .map(|(_, p)| p)
+            .collect();
+        let mut warnings = Vec::new();
+        // `@foto.png` attaches the image instead of its bytes as text.
+        let (img_tags, file_tags): (Vec<String>, Vec<String>) = tags
+            .iter()
+            .cloned()
+            .partition(|t| images::is_image_path(&mentions::resolve(&self.cwd, t)));
+        for t in &img_tags {
+            match images::store_file(&mentions::resolve(&self.cwd, t)) {
+                Ok(p) => imgs.push(p.to_string_lossy().to_string()),
+                Err(e) => warnings.push(format!("@{t}: {e}")),
+            }
+        }
         let mut msg = Message::user(content);
         msg.web = web;
-        if !tags.is_empty() {
-            let (body, warnings) = mentions::build_context(&tags, &self.cwd);
-            if !warnings.is_empty() {
-                self.set_status(warnings.join(" · "), true);
-            }
-            msg.files = tags;
+        msg.images = imgs;
+        if !file_tags.is_empty() {
+            let (body, w) = mentions::build_context(&file_tags, &self.cwd);
+            warnings.extend(w);
             msg.files_body = Some(body);
+        }
+        msg.files = tags;
+        if !warnings.is_empty() {
+            self.set_status(warnings.join(" · "), true);
         }
         if let Some((name, body)) = skill {
             msg.skill = Some(name);
@@ -693,6 +777,7 @@ impl App {
                     self.set_status("No se puede limpiar mientras responde", true);
                 } else {
                     let s = self.cur_mut();
+                    s.delete_images();
                     s.messages.clear();
                     s.rt.cache.clear();
                     s.rt.expanded.clear();
@@ -1163,7 +1248,8 @@ impl App {
             return;
         }
         let via = clipboard::copy(text);
-        self.set_status(format!("Copiado al portapapeles ({via})"), false);
+        let n = text.chars().count();
+        self.set_status(format!("Copiado: {n} caracteres ({via})"), false);
     }
 
     // ── input events ────────────────────────────────────────────────────────
@@ -1183,10 +1269,75 @@ impl App {
                     p.filter.push_str(text.trim());
                     self.picker_reset_sel();
                 }
-                _ => self.input.insert_str(&text),
+                _ => self.paste(&text),
             },
             _ => {}
         }
+    }
+
+    /// Text pasted into the input. File paths (drag and drop from a file manager)
+    /// become attachments: images are attached, other files tagged with `@`.
+    /// An empty paste usually means the clipboard holds only an image.
+    fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            self.paste_clipboard();
+            return;
+        }
+        let Some(paths) = images::pasted_paths(text, &self.cwd) else {
+            self.input.insert_str(text);
+            return;
+        };
+        for p in paths {
+            if images::is_image_path(&p) {
+                match images::store_file(&p) {
+                    Ok(stored) => self.attach_image(stored),
+                    Err(e) => self.set_status(format!("No se pudo adjuntar {}: {e}", p.display()), true),
+                }
+            } else {
+                let shown = p.strip_prefix(&self.cwd).map(|r| r.to_path_buf()).unwrap_or(p.clone());
+                let shown = shown.to_string_lossy().to_string();
+                if shown.contains(char::is_whitespace) {
+                    self.input.insert_str(&shown);
+                } else {
+                    self.insert_spaced(&format!("@{shown}"));
+                }
+            }
+        }
+    }
+
+    /// Ctrl+V: paste an image from the clipboard, or its text.
+    fn paste_clipboard(&mut self) {
+        match images::read_clipboard() {
+            images::Clip::Image(bytes) => match images::store(&bytes) {
+                Ok(p) => self.attach_image(p),
+                Err(e) => self.set_status(format!("No se pudo pegar la imagen: {e}"), true),
+            },
+            images::Clip::Text(t) if !t.is_empty() => self.paste(&t),
+            _ => self.set_status("El portapapeles está vacío (o no se puede leer)", false),
+        }
+    }
+
+    fn attach_image(&mut self, path: PathBuf) {
+        if self.input.is_empty() {
+            self.pending_images.clear();
+        }
+        let path = path.to_string_lossy().to_string();
+        let size = images::size_label(&path);
+        self.pending_images.push(path);
+        let n = self.pending_images.len();
+        self.insert_spaced(&images::placeholder(n));
+        self.set_status(format!("Imagen #{n} adjuntada ({size}) · el modelo debe aceptar imágenes"), false);
+    }
+
+    /// Insert a token with a space before it (if needed) and after it.
+    fn insert_spaced(&mut self, token: &str) {
+        let line = &self.input.lines[self.input.row];
+        let before = line.chars().take(self.input.col).last();
+        if before.is_some_and(|c| !c.is_whitespace()) {
+            self.input.insert_char(' ');
+        }
+        self.input.insert_str(token);
+        self.input.insert_char(' ');
     }
 
     fn on_key(&mut self, k: KeyEvent) {
@@ -1196,6 +1347,7 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        self.selection = None;
 
         if ctrl && k.code == KeyCode::Char('q') {
             self.quit = true;
@@ -1312,6 +1464,7 @@ impl App {
                     self.set_status("Pulsa Ctrl+Q para salir", false);
                 }
             }
+            KeyCode::Char('v') if ctrl => self.paste_clipboard(),
             KeyCode::Char('n') if ctrl => self.new_session(),
             KeyCode::Char('p') if ctrl => self.open_picker(),
             KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
@@ -1399,8 +1552,22 @@ impl App {
         self.hover = Some((x, y));
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(hit) = self.hit_at(x, y) {
-                    self.click(hit, x, y);
+                self.selection = None;
+                self.pending_click = None;
+                let Some(hit) = self.hit_at(x, y) else { return };
+                let free = matches!(self.modal, Modal::None) && self.cur().rt.approval.is_none();
+                if free && matches!(hit, Hit::Messages | Hit::Copy(_) | Hit::ToggleExpand(_)) {
+                    // Wait for mouse-up: a drag selects text instead of clicking.
+                    let p = self.sel_point(SelArea::Messages, x, y);
+                    self.selection = Some(Selection { area: SelArea::Messages, anchor: p, head: p, dragging: true, moved: false });
+                    self.pending_click = Some(hit);
+                    return;
+                }
+                let in_text = self.l_input_text.contains(Position { x, y });
+                self.click(hit.clone(), x, y);
+                if free && matches!(hit, Hit::Input) && in_text && !self.input.is_empty() {
+                    let p = self.sel_point(SelArea::Input, x, y);
+                    self.selection = Some(Selection { area: SelArea::Input, anchor: p, head: p, dragging: true, moved: false });
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => match self.drag {
@@ -1409,19 +1576,127 @@ impl App {
                     self.sidebar_width = w.clamp(18, 70);
                 }
                 Some(Drag::Scrollbar) => self.scrollbar_jump(y),
-                None => {}
+                None => self.drag_selection(x, y),
             },
             MouseEventKind::Up(_) => {
                 if self.drag == Some(Drag::Divider) {
                     self.state.sidebar_width = Some(self.sidebar_width);
                     self.state.save();
                 }
+                if self.drag.is_none() {
+                    self.drag_selection(x, y);
+                }
                 self.drag = None;
+                self.end_selection();
             }
             MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
             MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
             _ => {}
         }
+    }
+
+    /// Content position under the screen cell (x, y), clamped to the area.
+    fn sel_point(&self, area: SelArea, x: u16, y: u16) -> (usize, usize) {
+        match area {
+            SelArea::Messages => {
+                let r = self.l_messages;
+                let row = y.clamp(r.y, (r.y + r.height).saturating_sub(1)).saturating_sub(r.y) as usize;
+                let col = x.saturating_sub(r.x + 1) as usize;
+                (self.cur().rt.scroll + row, col)
+            }
+            SelArea::Input => {
+                let r = self.l_input_text;
+                let row = y.clamp(r.y, (r.y + r.height).saturating_sub(1)).saturating_sub(r.y) as usize;
+                let col = x.saturating_sub(r.x).min(r.width) as usize;
+                (self.input.scroll + row, col)
+            }
+        }
+    }
+
+    fn drag_selection(&mut self, x: u16, y: u16) {
+        let Some(sel) = self.selection else { return };
+        if !sel.dragging {
+            return;
+        }
+        // Past the top or bottom edge: scroll so longer text can be selected.
+        if sel.area == SelArea::Messages {
+            let r = self.l_messages;
+            if y < r.y {
+                self.scroll_messages(-1);
+            } else if y >= r.y + r.height {
+                self.scroll_messages(1);
+            }
+        }
+        let head = self.sel_point(sel.area, x, y);
+        if let Some(s) = &mut self.selection {
+            s.head = head;
+            if head != s.anchor && !s.moved {
+                s.moved = true;
+                self.pending_click = None;
+                if s.area == SelArea::Messages {
+                    self.sessions[self.current].rt.follow = false;
+                }
+            }
+        }
+    }
+
+    /// Keep scrolling while the mouse is held past the edge of the messages.
+    pub fn tick_selection(&mut self) -> bool {
+        match (self.selection, self.hover) {
+            (Some(s), Some((x, y))) if s.dragging && s.moved && s.area == SelArea::Messages => {
+                let r = self.l_messages;
+                if y < r.y || y >= r.y + r.height {
+                    self.drag_selection(x, y);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn end_selection(&mut self) {
+        let Some(mut sel) = self.selection else { return };
+        if !sel.dragging {
+            return;
+        }
+        sel.dragging = false;
+        if !sel.moved {
+            self.selection = None;
+            if let Some(hit) = self.pending_click.take() {
+                let (x, y) = self.hover.unwrap_or_default();
+                self.click(hit, x, y);
+            }
+            return;
+        }
+        self.selection = Some(sel);
+        let text = match sel.area {
+            SelArea::Messages => crate::ui::selection_text(self, &sel),
+            SelArea::Input => self.input_selection_text(&sel),
+        };
+        if text.trim().is_empty() {
+            self.selection = None;
+        } else {
+            self.copy(&text);
+            clipboard::copy_primary(&text);
+        }
+    }
+
+    fn input_selection_text(&self, sel: &Selection) -> String {
+        let rows = self.input.visual_rows(self.l_input_text.width.max(2) as usize);
+        let (a, b) = sel.range();
+        let mut out = String::new();
+        let mut prev_line = None;
+        for (vr, &(li, s, e)) in rows.iter().enumerate().take(b.0 + 1).skip(a.0) {
+            let Some((c0, c1)) = sel.cols(vr) else { continue };
+            if prev_line.is_some() && prev_line != Some(li) {
+                out.push('\n');
+            }
+            let row: String = self.input.lines[li].chars().skip(s).take(e - s).collect();
+            out.extend(row.chars().skip(c0).take(c1.saturating_sub(c0)));
+            prev_line = Some(li);
+        }
+        out
     }
 
     fn scroll_at(&mut self, x: u16, y: u16, delta: i32) {
@@ -1528,6 +1803,7 @@ impl App {
                     self.slash_accept(&it);
                 }
             }
+            Hit::OpenImage(path) => self.open_image(&path),
             Hit::Messages | Hit::ModalBody => {}
         }
     }
@@ -1559,6 +1835,9 @@ pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
             _ = tick.tick() => {
                 if app.any_busy() {
                     app.spinner = app.spinner.wrapping_add(1);
+                    dirty = true;
+                }
+                if app.tick_selection() {
                     dirty = true;
                 }
                 // Redraw once more when a status message expires.
@@ -1600,12 +1879,90 @@ mod tests {
 
     fn click(app: &mut App, pred: impl Fn(&Hit) -> bool) {
         let (r, _) = app.hits.iter().rev().find(|(_, h)| pred(h)).cloned().expect("hit not found");
-        app.on_event(Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: r.x,
-            row: r.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        mouse(app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+        mouse(app, MouseEventKind::Up(MouseButton::Left), r.x, r.y);
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.on_event(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+
+    fn copied() -> String {
+        crate::clipboard::LAST.with(|l| l.borrow().clone())
+    }
+
+    /// Screen position of the first occurrence of `needle`.
+    fn find_on_screen(screen: &str, needle: &str) -> (u16, u16) {
+        for (y, line) in screen.lines().enumerate() {
+            if let Some(i) = line.find(needle) {
+                return (line[..i].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen:\n{screen}");
+    }
+
+    #[tokio::test]
+    async fn select_to_copy_and_paste_images() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        app.sessions.insert(0, Session::new("ollama", "m", Mode::Chat));
+        app.current = 0;
+        app.cur_mut().push(Message::user("primera línea del usuario"));
+        let mut a = Message::new(Role::Assistant, "Hola, soy la respuesta.\n\nSegunda frase aquí.");
+        a.model = Some("m".into());
+        app.cur_mut().push(a);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let screen = draw(&mut term, &mut app);
+
+        // Drag from "soy" to the end of "Segunda": copied without the left bar.
+        let (x0, y0) = find_on_screen(&screen, "soy la");
+        let (x1, y1) = find_on_screen(&screen, "Segunda");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0, y0);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x1 + 3, y1);
+        let screen2 = draw(&mut term, &mut app);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x1 + 6, y1);
+        assert_eq!(copied(), "soy la respuesta.\n\nSegunda");
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x0, y0)].bg, crate::theme::SELECT, "selection is highlighted");
+        assert!(screen2.contains("soy la"));
+        assert!(app.status_text().is_some_and(|(t, _)| t.contains("Copiado")));
+        // A key press clears it.
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        assert!(app.selection.is_none());
+
+        // A plain click on "⧉ copiar" still copies the message.
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::Copy(t) if t.starts_with("Hola")));
+        assert!(copied().starts_with("Hola, soy"));
+
+        // Select inside the input.
+        app.input.set_text("texto para copiar");
+        draw(&mut term, &mut app);
+        let r = app.l_input_text;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x + 6, r.y);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 9, r.y);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 9, r.y);
+        assert_eq!(copied(), "para");
+        app.input.clear();
+
+        // Dropping an image file attaches it; dropping another file tags it.
+        let dir = std::env::temp_dir().join(format!("synapsis-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("captura de pantalla.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n0000IHDR").unwrap();
+        std::fs::write(dir.join("notas.txt"), "hola").unwrap();
+        app.cwd = dir.clone();
+        app.input.set_text("mira");
+        app.on_event(Event::Paste(format!("'{}'", img.display())));
+        app.on_event(Event::Paste(dir.join("notas.txt").display().to_string()));
+        assert_eq!(app.input.text(), "mira [Imagen #1] @notas.txt ");
+        assert_eq!(app.pending_images.len(), 1);
+        let stored = app.pending_images[0].clone();
+        assert!(stored.ends_with(".png") && stored.contains("synapsis/images/"));
+        assert_eq!(std::fs::read(&stored).unwrap(), std::fs::read(&img).unwrap());
+        let _ = std::fs::remove_file(&stored);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

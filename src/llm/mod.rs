@@ -75,6 +75,9 @@ pub struct Message {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_body: Option<String>,
+    /// Images sent with a user message: paths of the stored copies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
@@ -96,6 +99,7 @@ impl Message {
             web: false,
             files: Vec::new(),
             files_body: None,
+            images: Vec::new(),
         }
     }
     pub fn shell(command: &str, output: String, exit_code: Option<i32>) -> Self {
@@ -281,7 +285,9 @@ pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
                     text.push_str("\n\n");
                 }
                 text.push_str(&m.content);
-                out.push(Message::user(text));
+                let mut u = Message::user(text);
+                u.images = m.images.clone();
+                out.push(u);
             }
             _ => out.push(m.clone()),
         }
@@ -322,6 +328,46 @@ pub fn error_text(text: &str) -> String {
     }
 }
 
+/// The images of a message as (media type, base64), skipping missing files.
+pub fn image_data(m: &Message) -> Vec<(&'static str, String)> {
+    m.images.iter().filter_map(|p| crate::images::load_b64(p)).collect()
+}
+
 pub fn new_call_id() -> String {
     format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_in_each_protocol() {
+        let dir = std::env::temp_dir().join(format!("synapsis-wire-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("a.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nxx").unwrap();
+        let mut m = Message::user("¿qué ves en [Imagen #1]?");
+        m.images = vec![img.to_string_lossy().to_string(), "/no/existe.png".into()];
+        m.web = true; // goes through the prepare_history rewrite
+        let h = prepare_history(&[m]);
+        assert_eq!(h[0].images.len(), 2, "images survive prepare_history");
+        let b64 = crate::clipboard::base64(b"\x89PNG\r\n\x1a\nxx");
+
+        let o = openai::to_wire(&h[0]);
+        assert_eq!(o["content"][0]["type"], "text");
+        assert_eq!(o["content"][1]["image_url"]["url"], format!("data:image/png;base64,{b64}"));
+        assert_eq!(o["content"].as_array().unwrap().len(), 2, "missing files are skipped");
+
+        let l = ollama::to_wire(&h[0]);
+        assert_eq!(l["images"], serde_json::json!([b64]));
+
+        let a = anthropic::to_wire(&h, false);
+        let c = &a[0]["content"];
+        assert_eq!(c[0]["type"], "image");
+        assert_eq!(c[0]["source"]["media_type"], "image/png");
+        assert_eq!(c[0]["source"]["data"], b64);
+        assert_eq!(c[1]["type"], "text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

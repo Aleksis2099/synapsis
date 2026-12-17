@@ -10,7 +10,7 @@ use ratatui::widgets::{
 use serde_json::Value;
 
 use crate::agent::Approval;
-use crate::app::{App, EntryKind, Hit, Modal, SlashKind};
+use crate::app::{App, EntryKind, Hit, Modal, SelArea, Selection, SlashKind};
 use crate::connect::{self, Field, KeyNeed, PRESETS, Step};
 use crate::config::Auth;
 use crate::config::Mode;
@@ -324,21 +324,37 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             if let Some(skill) = &m.skill {
                 label.push(Span::styled(format!("  ⚡ {skill}"), bold(PURPLE)));
             }
-            if !m.files.is_empty() {
-                let n = m.files.len();
+            let n = m.files.iter().filter(|f| !crate::images::is_image_path(std::path::Path::new(f))).count();
+            if n > 0 {
                 label.push(Span::styled(
                     format!("  @ {n} {}", if n == 1 { "archivo" } else { "archivos" }),
                     bold(GREEN),
                 ));
             }
+            if !m.images.is_empty() {
+                let n = m.images.len();
+                label.push(Span::styled(
+                    format!("  ▣ {n} {}", if n == 1 { "imagen" } else { "imágenes" }),
+                    bold(YELLOW),
+                ));
+            }
             header(&mut r, &g, label, Some(&m.content));
-            if m.files.is_empty() {
+            if m.files.is_empty() && m.images.is_empty() {
                 markdown::plain(&m.content, width, &g, fg(FG), &mut r);
             } else {
                 for line in m.content.split('\n') {
                     let spans = tag_spans(&line.replace('\t', "    "), &m.files);
                     r.extend(markdown::wrap(spans, width, &g, &g, true));
                 }
+            }
+            for (i, path) in m.images.iter().enumerate() {
+                let mut l = g.clone();
+                l.push(Span::styled(format!("▣ Imagen #{} ", i + 1), fg(YELLOW)));
+                l.push(Span::styled(format!("· {} ", crate::images::size_label(path)), fg(DIM)));
+                let x = spans_w(&l);
+                l.push(Span::styled("abrir", fg(FAINT)));
+                r.push(Line::from(l));
+                r.hit_last(x, 5, Hit::OpenImage(path.clone()));
             }
             r.push(Line::default());
         }
@@ -478,7 +494,14 @@ fn tag_spans(line: &str, tags: &[String]) -> Vec<Span<'static>> {
         let tagged = word
             .strip_prefix('@')
             .is_some_and(|w| tags.iter().any(|t| w == t || w.trim_end_matches([',', ';', ':', ')', '!', '?', '.']) == t));
-        if tagged {
+        let image = word.starts_with('#') && word.trim_end_matches([',', '.', ':', ';']).ends_with(']') && plain.ends_with("[Imagen ");
+        if image {
+            plain.truncate(plain.len() - "[Imagen ".len());
+            if !plain.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut plain), fg(FG)));
+            }
+            out.push(Span::styled(format!("[Imagen {word}"), bold(YELLOW)));
+        } else if tagged {
             if !plain.is_empty() {
                 out.push(Span::styled(std::mem::take(&mut plain), fg(FG)));
             }
@@ -797,10 +820,18 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     drop(blocks);
 
     // Hover underline for clickable spans.
+    let widths: Vec<usize> = visible.iter().map(|l| spans_w(&l.spans)).collect();
     f.render_widget(Paragraph::new(visible), content);
     for (r, _) in &hits {
         if hovered(app, *r) {
             f.buffer_mut().set_style(*r, Style::default().fg(CYAN).add_modifier(Modifier::UNDERLINED));
+        }
+    }
+    if let Some(sel) = app.selection.filter(|s| s.area == SelArea::Messages && s.moved) {
+        for (row, w) in widths.iter().enumerate() {
+            if let Some((c0, c1)) = sel.cols(scroll + row) {
+                highlight(f, content, row as u16, c0, c1.min(*w));
+            }
         }
     }
 
@@ -837,6 +868,62 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     s.rt.max_scroll = max_scroll;
     s.rt.scroll = scroll;
     app.hits.extend(hits);
+}
+
+/// Paint columns [c0, c1) of a row of `area` as selected.
+fn highlight(f: &mut Frame, area: Rect, row: u16, c0: usize, c1: usize) {
+    let c1 = c1.min(area.width as usize);
+    if c0 >= c1 || row >= area.height {
+        return;
+    }
+    let r = Rect { x: area.x + c0 as u16, y: area.y + row, width: (c1 - c0) as u16, height: 1 };
+    f.buffer_mut().set_style(r, Style::default().bg(SELECT).fg(FG));
+}
+
+/// Display columns [c0, c1) of a string.
+fn slice_cols(s: &str, c0: usize, c1: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col >= c1 {
+            break;
+        }
+        if col >= c0 {
+            out.push(ch);
+        }
+        col += w;
+    }
+    out
+}
+
+/// The text of a mouse selection over the messages, as it reads on screen
+/// (without the colored bar on the left of each message).
+pub fn selection_text(app: &App, sel: &Selection) -> String {
+    let width = app.l_messages.width.saturating_sub(3) as usize;
+    let s = app.cur();
+    let streaming = render_streaming(s, width, app.spinner);
+    let lines = (0..s.messages.len())
+        .filter_map(|i| s.rt.cache.get(&i).map(|c| &c.2))
+        .chain(streaming.iter())
+        .flat_map(|b| b.lines.iter());
+    let ((a, _), (b, _)) = sel.range();
+    let mut out: Vec<String> = Vec::new();
+    for (i, line) in lines.enumerate().take(b + 1).skip(a) {
+        let Some((mut c0, c1)) = sel.cols(i) else { continue };
+        let text: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+        if text.starts_with("┃ ") {
+            c0 = c0.max(2);
+        }
+        out.push(slice_cols(&text, c0, c1).trim_end().to_string());
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    while out.first().is_some_and(|l| l.is_empty()) {
+        out.remove(0);
+    }
+    out.join("\n")
 }
 
 // ── input ────────────────────────────────────────────────────────────────────
@@ -889,7 +976,15 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
                 Line::from(app.input.lines[li].chars().skip(s).take(e - s).collect::<String>())
             })
             .collect();
+        let widths: Vec<usize> = lines.iter().map(|l| spans_w(&l.spans)).collect();
         f.render_widget(Paragraph::new(lines).style(fg(FG)), text);
+        if let Some(sel) = app.selection.filter(|s| s.area == SelArea::Input && s.moved) {
+            for (row, w) in widths.iter().enumerate() {
+                if let Some((c0, c1)) = sel.cols(app.input.scroll + row) {
+                    highlight(f, text, row as u16, c0, c1.min(*w));
+                }
+            }
+        }
     }
     let modal_open = !matches!(app.modal, Modal::None) || app.cur().rt.approval.is_some();
     if !modal_open {
@@ -1183,6 +1278,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("/web <pregunta>", "Buscar en internet en ese mensaje"),
         ("Esc · Ctrl+C", "Detener la respuesta o el comando"),
         ("Ctrl+Y", "Copiar la última respuesta"),
+        ("Ctrl+V", "Pegar imagen o texto del portapapeles"),
         ("PgUp / PgDn · rueda", "Desplazar el chat"),
         ("", "Modos y modelos"),
         ("Tab · Ctrl+T", "Cambiar entre Chat y Agente"),
@@ -1196,7 +1292,8 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("", "Ratón"),
         ("clic", "Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir"),
         ("arrastrar borde", "Cambiar el ancho del panel lateral"),
-        ("Shift+arrastrar", "Seleccionar texto con la terminal"),
+        ("arrastrar sobre texto", "Seleccionar y copiar al soltar"),
+        ("soltar archivos", "Imágenes se adjuntan · otros se etiquetan con @"),
         ("", "Comandos (escribe / para ver el menú)"),
         ("/connect [proveedor]", "Añadir un proveedor o su API key"),
         ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),

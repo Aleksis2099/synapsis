@@ -14,6 +14,8 @@ pub const PANEL: Color = Color::Rgb(26, 27, 38);
 pub const PANEL2: Color = Color::Rgb(31, 35, 53);
 pub const CODE_BG: Color = Color::Rgb(36, 40, 59);
 pub const SEL: Color = Color::Rgb(45, 52, 82);
+/// Background of text selected with the mouse.
+pub const SELECT: Color = Color::Rgb(58, 78, 132);
 pub const HOVER: Color = Color::Rgb(37, 42, 65);
 pub const BORDER: Color = Color::Rgb(59, 66, 97);
 

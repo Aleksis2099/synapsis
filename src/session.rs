@@ -171,6 +171,18 @@ impl Session {
 
     pub fn delete_file(&self) {
         let _ = std::fs::remove_file(Self::dir().join(format!("{}.json", self.id)));
+        self.delete_images();
+    }
+
+    /// Remove the stored copies of the images pasted in this chat.
+    pub fn delete_images(&self) {
+        let store = crate::images::dir();
+        for p in self.messages.iter().flat_map(|m| &m.images) {
+            let p = std::path::Path::new(p);
+            if p.starts_with(&store) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     pub fn load_all() -> Vec<Session> {

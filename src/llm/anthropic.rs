@@ -31,7 +31,7 @@ fn text_block(t: &str) -> Value {
 
 /// Convert the conversation into Anthropic `messages`, merging consecutive turns
 /// of the same role (tool results become `tool_result` blocks in a user turn).
-fn to_wire(history: &[Message], has_tools: bool) -> Vec<Value> {
+pub(super) fn to_wire(history: &[Message], has_tools: bool) -> Vec<Value> {
     let mut out: Vec<(String, Vec<Value>)> = Vec::new();
     for m in history {
         // Without tools in the request the API rejects tool blocks: replay them as text.
@@ -49,6 +49,16 @@ fn to_wire(history: &[Message], has_tools: bool) -> Vec<Value> {
             continue;
         }
         let (role, blocks): (&str, Vec<Value>) = match m.role {
+            Role::User if !m.images.is_empty() => {
+                let mut b: Vec<Value> = super::image_data(m)
+                    .into_iter()
+                    .map(|(mime, data)| {
+                        json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+                    })
+                    .collect();
+                b.push(text_block(&m.content));
+                ("user", b)
+            }
             Role::User | Role::System | Role::Notice | Role::Shell => ("user", vec![text_block(&m.content)]),
             Role::Assistant => {
                 if !m.provider_blocks.is_empty() {

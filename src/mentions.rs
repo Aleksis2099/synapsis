@@ -66,7 +66,7 @@ fn is_subsequence(needle: &str, hay: &str) -> bool {
     needle.chars().all(|c| it.any(|h| h == c))
 }
 
-fn resolve(cwd: &Path, p: &str) -> PathBuf {
+pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {

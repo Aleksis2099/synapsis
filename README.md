@@ -73,6 +73,7 @@ Cualquier servidor compatible con OpenAI (llama.cpp, vLLM, LocalAI…) se añade
 | Esc · Ctrl+C | Detener la respuesta |
 | Ctrl+O | Auto-aprobar herramientas del agente en este chat |
 | Ctrl+Y | Copiar la última respuesta |
+| Ctrl+V | Pegar una imagen (o texto) del portapapeles |
 | Ctrl+B | Mostrar u ocultar el panel lateral |
 | PgUp / PgDn | Desplazar el chat |
 | F1 | Ayuda |
@@ -80,8 +81,24 @@ Cualquier servidor compatible con OpenAI (llama.cpp, vLLM, LocalAI…) se añade
 
 Comandos (menú con `/`): `!comando` (shell), `@archivo`, `/web <pregunta>`, `/skill <petición>`, `/connect [proveedor]`, `/skills`, `/new`, `/model`, `/chat`, `/agent`, `/auto`, `/clear`, `/cd <carpeta>`, `/quit`.
 
-Con el ratón capturado, la terminal no selecciona texto por sí sola: usa **Shift+arrastrar** para
-seleccionarlo, o los botones `⧉ copiar`.
+## Copiar: seleccionar con el ratón
+
+Arrastra sobre el texto de los mensajes (o del cuadro de entrada) y al soltar **queda copiado** al
+portapapeles y a la selección primaria (clic central). Si arrastras más allá del borde superior o
+inferior, el chat se desplaza para seguir seleccionando. Un clic o una tecla quita el resaltado.
+Los botones `⧉ copiar` copian un mensaje entero, y **Shift+arrastrar** sigue usando la selección
+propia de la terminal.
+
+## Imágenes
+
+- **Ctrl+V** pega la imagen del portapapeles (una captura de pantalla, por ejemplo).
+- **Arrastrar un archivo** a la terminal (o pegar su ruta) lo adjunta; otros archivos se etiquetan con `@`.
+- `@foto.png` también adjunta la imagen.
+
+En el texto aparece `[Imagen #1]`; si borras esa marca, la imagen no se envía. Formatos: PNG, JPEG,
+WebP y GIF (máx. 20 MB). Se guarda una copia en `~/.local/share/synapsis/images/` (se borra con el
+chat) y en el mensaje puedes pulsar **abrir** para verla. El modelo tiene que aceptar imágenes
+(p. ej. `gemma4`, `qwen2.5vl`, `llava` en Ollama; Claude; GPT-4o y posteriores).
 
 ## Comandos: escribe `/`
 
@@ -185,6 +202,7 @@ respondiendo y con ⚠ los que esperan tu aprobación.
 - Configuración: `~/.config/synapsis/config.toml`
 - Claves guardadas con `/connect`: `~/.local/share/synapsis/auth.json`
 - Chats: `~/.local/share/synapsis/sessions/*.json`
+- Imágenes pegadas: `~/.local/share/synapsis/images/`
 
 ## Estructura
 

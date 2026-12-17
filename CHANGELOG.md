@@ -1,5 +1,14 @@
 # Cambios
 
+## 0.3.0 — 2026-12-16
+
+- Seleccionar texto con el ratón lo copia al soltar (portapapeles y selección primaria), en los
+  mensajes y en la entrada; el chat se desplaza si arrastras más allá del borde.
+- Imágenes: Ctrl+V pega la del portapapeles, arrastrar un archivo o `@foto.png` la adjunta. Se
+  envían a Ollama, APIs compatibles con OpenAI y Anthropic. Botón «abrir» en el mensaje.
+- Pegar rutas de archivos que no son imágenes las etiqueta con `@`.
+- Borrar un chat (o `/clear`) borra también sus imágenes guardadas.
+
 ## 0.2.0 — 2026-12-16
 
 - Nuevo nombre: **synapsis**, comando `syn`. Las carpetas de `aitui` se migran solas.

@@ -1,0 +1,323 @@
+//! Images pasted into a message: read from the clipboard (Ctrl+V) or from a
+//! pasted file path, stored under `~/.local/share/synapsis/images/`, and sent
+//! base64-encoded to models that accept images.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+pub const MAX_BYTES: usize = 20 * 1024 * 1024;
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Image type from the first bytes of the file.
+pub fn sniff(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn ext(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+pub fn dir() -> PathBuf {
+    crate::config::data_dir().join("images")
+}
+
+/// Save image bytes and return the stored file's path.
+pub fn store(bytes: &[u8]) -> Result<PathBuf> {
+    let Some(mime) = sniff(bytes) else {
+        bail!("formato no soportado (usa PNG, JPEG, WebP o GIF)");
+    };
+    if bytes.len() > MAX_BYTES {
+        bail!("la imagen pesa {} MB (máximo 20 MB)", bytes.len() / (1024 * 1024));
+    }
+    let dir = dir();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4().simple(), ext(mime)));
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+/// Copy an image file into the store (so the chat keeps working if the original moves).
+pub fn store_file(path: &Path) -> Result<PathBuf> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() as usize > MAX_BYTES {
+        bail!("la imagen pesa {} MB (máximo 20 MB)", meta.len() / (1024 * 1024));
+    }
+    store(&std::fs::read(path)?)
+}
+
+/// (media type, base64 data) of a stored image, for the request body.
+pub fn load_b64(path: &str) -> Option<(&'static str, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    let mime = sniff(&bytes)?;
+    Some((mime, crate::clipboard::base64(&bytes)))
+}
+
+pub fn size_label(path: &str) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() >= 1024 * 1024 => format!("{:.1} MB", m.len() as f64 / (1024.0 * 1024.0)),
+        Ok(m) => format!("{} KB", m.len().div_ceil(1024)),
+        Err(_) => "no disponible".into(),
+    }
+}
+
+pub fn is_image_path(p: &Path) -> bool {
+    let e = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+}
+
+/// The placeholder put in the input for the n-th pasted image (1-based).
+pub fn placeholder(n: usize) -> String {
+    format!("[Imagen #{n}]")
+}
+
+// ── clipboard ────────────────────────────────────────────────────────────────
+
+/// Run a clipboard tool with a time limit; None if it is missing or fails.
+fn run(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let buf = reader.join().ok()?;
+                return status.success().then_some(buf);
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// What the clipboard holds: an image, text, or nothing usable.
+pub enum Clip {
+    Image(Vec<u8>),
+    Text(String),
+    Empty,
+}
+
+pub fn read_clipboard() -> Clip {
+    let (types, get): (Vec<String>, Box<dyn Fn(&str) -> Option<Vec<u8>>>) = if wayland() {
+        let types = run("wl-paste", &["--list-types"]).unwrap_or_default();
+        (
+            String::from_utf8_lossy(&types).lines().map(str::to_string).collect(),
+            Box::new(|t: &str| run("wl-paste", &["--no-newline", "--type", t])),
+        )
+    } else if std::env::var_os("DISPLAY").is_some() {
+        let types = run("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).unwrap_or_default();
+        (
+            String::from_utf8_lossy(&types).lines().map(str::to_string).collect(),
+            Box::new(|t: &str| run("xclip", &["-selection", "clipboard", "-t", t, "-o"])),
+        )
+    } else {
+        return Clip::Empty;
+    };
+    if let Some(t) = IMAGE_TYPES.iter().find(|t| types.iter().any(|x| x == *t))
+        && let Some(bytes) = get(t)
+        && sniff(&bytes).is_some()
+    {
+        return Clip::Image(bytes);
+    }
+    // File managers copy files as a list of URIs.
+    if types.iter().any(|t| t == "text/uri-list")
+        && let Some(b) = get("text/uri-list")
+    {
+        let text = String::from_utf8_lossy(&b).to_string();
+        if !text.trim().is_empty() {
+            return Clip::Text(text);
+        }
+    }
+    for t in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"] {
+        if types.iter().any(|x| x == t)
+            && let Some(b) = get(t)
+        {
+            return Clip::Text(String::from_utf8_lossy(&b).to_string());
+        }
+    }
+    Clip::Empty
+}
+
+// ── pasted paths ─────────────────────────────────────────────────────────────
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// One pasted item as a path: handles `file://` URIs, quotes and `\ ` escapes.
+fn as_path(item: &str, cwd: &Path) -> Option<PathBuf> {
+    let mut s = item.trim().to_string();
+    if s.len() >= 2 && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"'))) {
+        s = s[1..s.len() - 1].to_string();
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = percent_decode(rest.strip_prefix("localhost").unwrap_or(rest));
+    }
+    s = s.replace("\\ ", " ");
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        s = home.join(rest).to_string_lossy().to_string();
+    }
+    if s.is_empty() || s.contains('\n') {
+        return None;
+    }
+    let p = PathBuf::from(&s);
+    let p = if p.is_absolute() { p } else { cwd.join(p) };
+    p.is_file().then_some(p)
+}
+
+/// If the pasted text is only file paths (drag and drop, or files copied in a
+/// file manager), return them.
+pub fn pasted_paths(text: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 8192 {
+        return None;
+    }
+    if let Some(p) = as_path(t, cwd) {
+        return Some(vec![p]);
+    }
+    // One path per line (uri-list), or several quoted / escaped paths on one line.
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    let items: Vec<String> = if lines.len() > 1 {
+        lines.iter().map(|s| s.to_string()).collect()
+    } else {
+        split_shell_words(t)
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    items.iter().map(|i| as_path(i, cwd)).collect()
+}
+
+/// Split on spaces, keeping quoted parts and `\ ` together.
+fn split_shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_sniffing() {
+        let root = std::env::temp_dir().join(format!("synapsis-img-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("mis fotos")).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n0000IHDR";
+        std::fs::write(root.join("mis fotos/a b.png"), png).unwrap();
+        std::fs::write(root.join("c.png"), png).unwrap();
+        let a = root.join("mis fotos/a b.png");
+        let c = root.join("c.png");
+
+        assert_eq!(sniff(png), Some("image/png"));
+        assert_eq!(sniff(b"hola"), None);
+        let one = |t: &str| pasted_paths(t, &root);
+        assert_eq!(one(&format!("'{}'", a.display())), Some(vec![a.clone()]));
+        assert_eq!(one(&a.display().to_string().replace(' ', "\\ ")), Some(vec![a.clone()]));
+        assert_eq!(one(&format!("file://{}", a.display().to_string().replace(' ', "%20"))), Some(vec![a.clone()]));
+        assert_eq!(one("c.png"), Some(vec![c.clone()]));
+        assert_eq!(one(&format!("'{}' {}", a.display(), c.display())), Some(vec![a.clone(), c.clone()]));
+        assert_eq!(one("hola mundo"), None);
+        assert_eq!(one("c.png y algo más"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Needs an image in the clipboard: wl-copy < foto.png
+    #[test]
+    #[ignore]
+    fn clipboard_image() {
+        match super::read_clipboard() {
+            super::Clip::Image(b) => println!("imagen {:?}, {} bytes", super::sniff(&b), b.len()),
+            super::Clip::Text(t) => panic!("texto: {t:?}"),
+            super::Clip::Empty => panic!("vacío"),
+        }
+    }
+}

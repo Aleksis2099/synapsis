@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.3.1 — 2026-12-16
+
+- Listo para publicar en GitHub: README nuevo, licencia MIT, `.gitignore` que evita subir secretos.
+- `install.sh`: instala o actualiza desde git (`git clone` + `cargo install`), con `--searxng`,
+  `--uninstall` y `--purge`.
+- Ejemplos de skills genéricos.
+
 ## 0.3.0 — 2026-12-16
 
 - Seleccionar texto con el ratón lo copia al soltar (portapapeles y selección primaria), en los

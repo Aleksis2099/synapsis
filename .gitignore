@@ -1,1 +1,17 @@
+# Compilación
 /target
+
+# Nunca subir secretos ni datos locales
+.env
+.env.*
+*.pem
+*.key
+auth.json
+.claude/settings.local.json
+
+# Editores y sistema
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

@@ -1,8 +1,14 @@
 [package]
 name = "synapsis"
-description = "Chat y agentes de IA en la terminal"
-version = "0.3.0"
+description = "Chat y agentes de IA en la terminal (TUI), con modelos locales o en la nube"
+version = "0.3.1"
 edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Aleksis2099/synapsis"
+readme = "README.md"
+keywords = ["tui", "llm", "ollama", "agent", "chat"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "syn"

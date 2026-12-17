@@ -1,65 +1,144 @@
-# synapsis
+<div align="center">
 
-Se ejecuta con **`syn`**. Cliente de terminal (TUI) en Rust para conversar con modelos de IA, **locales o en la nube**,
-en dos modos:
+# ◆ synapsis
 
-- **Chat**: conversación normal.
-- **Agente**: el modelo puede explorar, leer, editar archivos y ejecutar comandos en la carpeta
-  de trabajo. Escribir archivos y ejecutar comandos pide tu aprobación.
+**Chat y agentes de IA en tu terminal, con modelos locales o en la nube.**
 
-Se usa con el ratón: clic en los chats, en el modelo, en los modos, en los botones, en `⧉ copiar`
-y en `▸` para desplegar el razonamiento o la salida de las herramientas. La rueda desplaza la vista
-y puedes arrastrar el borde del panel lateral para cambiar su ancho.
+Una TUI escrita en Rust que se usa con teclado *y* ratón. Habla con Ollama, LM Studio, llama.cpp,
+OpenAI, Anthropic, OpenRouter, Gemini, Groq y cualquier API compatible con OpenAI. Puede funcionar
+como agente que lee, edita y ejecuta en tu proyecto (siempre pidiendo permiso).
 
-## Instalar y ejecutar
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
+![Linux](https://img.shields.io/badge/plataforma-Linux-lightgrey.svg)
+
+</div>
+
+```
+ ☰  ◆ synapsis v0.3.1 │  Chat   Agente  │  ollama › gemma4:e4b ▾            auto-aprobar: no   ? ayuda
+ ＋  Nuevo chat        │ ┃ Tú  ⧉ copiar
+ CHATS (3)            │ ┃ Arregla el bug en main.rs por favor
+ ◇ Arregla el bug … ✕ │
+   20:09 · agente     │ ┃ ◆ gemma4:e4b  ⧉ copiar
+ ○ Resumen del art…   │ ┃ ▸ Pensamiento · 2 líneas (clic para ver)
+   19:52 · chat       │ ┃ Voy a revisar el archivo.
+ ◇ Script de copia…   │ ┃ ⚙ read_file src/main.rs
+   19:37 · agente     │ ┃   ↳      1    fn main() {
+                      │ ┃ ▍ Listo
+                      │ ┃ El problema era un unwrap():
+                      │ ┃ ╭─ rust ⧉ copiar
+                      │ ┃ │ fn main() { println!("hola"); }
+                      │ ┃ ╰─
+                      │╭─ Agente ─────────────────── Enter enviar · ⇧Enter nueva línea · ! shell ─╮
+                      ││ Pide algo al agente…                                                     │
+                      │╰─────────────────────────────────────────────────────────────── ➤ Enviar ─╯
+```
+
+## Características
+
+- **Dos modos**: *Chat* para conversar y *Agente* para trabajar en una carpeta con herramientas
+  (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`).
+- **Local o en la nube**: Ollama (API nativa), cualquier servidor compatible con OpenAI y Anthropic.
+  `/connect` añade proveedores de forma interactiva.
+- **Ratón**: clic en chats, modelos, modos y botones. Arrastra para **seleccionar y copiar** texto.
+- **Imágenes**: Ctrl+V pega una captura y también puedes arrastrar archivos. Funciona con modelos con visión.
+- **`@archivo`**: etiqueta archivos o carpetas y su contenido va con el mensaje.
+- **`/web`**: búsqueda en internet con un SearXNG local, también para modelos locales.
+- **`!comando`**: ejecuta en tu shell (incluso con `sudo`) y el modelo ve la salida.
+- **Skills**: instrucciones reutilizables (`/nombre petición`) que solo se cargan cuando las usas.
+- **Varios chats a la vez**, guardados en disco. Las claves de API se guardan en local con permisos 600.
+
+## Instalación
+
+### Con el instalador (recomendado)
 
 ```sh
-cargo install --path .     # instala el comando `syn`
-syn                        # o: cargo run --release
-syn --agent -C ~/mi-proyecto
-syn -m ollama/gpt-oss:20b
-syn -m anthropic/claude-opus-5-5
-syn --help
-syn --version
+curl -fsSL https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh | bash
 ```
+
+O, si prefieres ver el código antes:
+
+```sh
+git clone https://github.com/Aleksis2099/synapsis.git
+cd synapsis
+./install.sh
+```
+
+El instalador:
+
+1. Comprueba `git`, un compilador de C y `curl`. Si faltan, te dice cómo instalarlos y pregunta
+   antes de usar `sudo`.
+2. Comprueba Rust (1.85 o más). Si no lo tienes, ofrece instalarlo con [rustup](https://rustup.rs)
+   en tu usuario.
+3. Descarga el código en `~/.local/src/synapsis`, lo compila y deja el comando **`syn`** en
+   `~/.local/bin`.
+4. Te avisa si `~/.local/bin` no está en tu `PATH`.
+
+| Opción | Qué hace |
+|---|---|
+| `./install.sh` | Instala o **actualiza** (vuelve a ejecutarlo para actualizar) |
+| `./install.sh --searxng` | Además instala SearXNG en tu usuario para `/web` |
+| `./install.sh --uninstall` | Quita el programa y conserva tus chats y configuración |
+| `./install.sh --purge` | Quita el programa y borra también configuración, claves y chats |
+
+### A mano
+
+```sh
+git clone https://github.com/Aleksis2099/synapsis.git
+cd synapsis
+cargo install --path .     # deja `syn` en ~/.cargo/bin
+```
+
+### Opcional
+
+- **Ollama** para modelos locales: <https://ollama.com/download>
+- **wl-clipboard** (Wayland) o **xclip** (X11) para copiar y pegar imágenes.
+- **SearXNG** para `/web`: `./install.sh --searxng`.
+
+## Primeros pasos
+
+```sh
+syn                              # abre la interfaz
+syn --agent -C ~/mi-proyecto     # modo agente en esa carpeta
+syn -m ollama/gemma4:e4b         # con un modelo concreto (proveedor/modelo)
+syn --help
+```
+
+1. Si tienes Ollama funcionando, sus modelos aparecen solos en `Ctrl+P`.
+2. Para un servicio en la nube escribe `/connect`, elige el proveedor y pega tu API key.
+3. Escribe y pulsa Enter. `Tab` cambia entre Chat y Agente. `F1` muestra todos los atajos.
 
 ## Proveedores
 
-### Añadir uno de forma interactiva: `/connect`
+### `/connect` (interactivo)
 
-Escribe `/connect` (o elige **＋ Conectar un proveedor…** en `Ctrl+P`):
+Escribe `/connect` o elige **＋ Conectar un proveedor…** en `Ctrl+P`:
 
-1. Elige el proveedor de la lista: OpenAI, Anthropic, OpenRouter, Gemini, Groq, DeepSeek, Mistral,
-   xAI, Together, Fireworks, Cerebras, Moonshot, Hugging Face, Ollama (local o en otra máquina),
-   LM Studio, llama.cpp, vLLM o **Otro compatible con OpenAI/Anthropic**.
+1. Elige el proveedor: OpenAI, Anthropic, OpenRouter, Gemini, Groq, DeepSeek, Mistral, xAI,
+   Together, Fireworks, Cerebras, Moonshot, Hugging Face, Ollama (local o en otra máquina),
+   LM Studio, llama.cpp, vLLM, u **otro compatible con OpenAI/Anthropic**.
 2. Pega la API key o escribe la URL, según el caso.
-3. synapsis prueba la conexión pidiendo la lista de modelos, lo guarda y te abre el selector con ellos.
+3. synapsis prueba la conexión pidiendo la lista de modelos y lo guarda.
 
-`/connect openai` va directo a ese proveedor (sirve también para cambiar una clave). Las claves se
-guardan en `~/.local/share/synapsis/auth.json` con permisos 600 (solo tu usuario puede leerlo), nunca
-en `config.toml`. El proveedor nuevo se añade a `config.toml` sin tocar tus comentarios. Si un
-servicio no tiene lista de modelos, usa **Guardar igualmente** y escribe `proveedor/modelo` en el
-selector.
+Las claves se guardan en `~/.local/share/synapsis/auth.json` con permisos 600, nunca en
+`config.toml`. También puedes usar variables de entorno (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`…).
 
-### A mano, en el archivo
+### En el archivo de configuración
 
-La primera vez se crea `~/.config/synapsis/config.toml` (ruta: `syn --config-path`). Ya incluye:
+La primera vez se crea `~/.config/synapsis/config.toml` (ruta: `syn --config-path`) con Ollama, LM
+Studio, Anthropic, OpenAI, OpenRouter, Gemini, Groq, DeepSeek y Mistral ya definidos. Para añadir
+otro servidor compatible con OpenAI:
 
-| Proveedor   | Tipo        | Clave |
-|-------------|-------------|-------|
-| ollama      | `ollama` (API nativa, con `num_ctx`) | no hace falta |
-| lmstudio    | `openai`    | no hace falta |
-| anthropic   | `anthropic` | `ANTHROPIC_API_KEY` |
-| openai      | `openai`    | `OPENAI_API_KEY` |
-| openrouter  | `openai`    | `OPENROUTER_API_KEY` |
-| gemini      | `openai`    | `GEMINI_API_KEY` |
-| groq        | `openai`    | `GROQ_API_KEY` |
-| deepseek    | `openai`    | `DEEPSEEK_API_KEY` |
-| mistral     | `openai`    | `MISTRAL_API_KEY` |
+```toml
+[[providers]]
+name = "mi-servidor"
+kind = "openai"                 # openai | anthropic | ollama
+base_url = "http://localhost:8080/v1"
+api_key_env = "MI_SERVIDOR_KEY" # opcional
+```
 
-Cualquier servidor compatible con OpenAI (llama.cpp, vLLM, LocalAI…) se añade con otro bloque
-`[[providers]]` y `kind = "openai"`. Los modelos se piden a cada API al arrancar. En el selector
-(`Ctrl+P`) también puedes escribir `proveedor/modelo` para usar uno que no aparezca en la lista.
+En el selector (`Ctrl+P`) puedes escribir `proveedor/modelo` para usar un modelo que no aparezca en
+la lista.
 
 ## Atajos
 
@@ -75,63 +154,41 @@ Cualquier servidor compatible con OpenAI (llama.cpp, vLLM, LocalAI…) se añade
 | Ctrl+Y | Copiar la última respuesta |
 | Ctrl+V | Pegar una imagen (o texto) del portapapeles |
 | Ctrl+B | Mostrar u ocultar el panel lateral |
-| PgUp / PgDn | Desplazar el chat |
+| PgUp / PgDn · rueda | Desplazar el chat |
 | F1 | Ayuda |
 | Ctrl+Q | Salir |
 
-Comandos (menú con `/`): `!comando` (shell), `@archivo`, `/web <pregunta>`, `/skill <petición>`, `/connect [proveedor]`, `/skills`, `/new`, `/model`, `/chat`, `/agent`, `/auto`, `/clear`, `/cd <carpeta>`, `/quit`.
+Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/model`,
+`/connect`, `/chat`, `/agent`, `/auto`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
 
-## Copiar: seleccionar con el ratón
+## Ratón y copiar
 
-Arrastra sobre el texto de los mensajes (o del cuadro de entrada) y al soltar **queda copiado** al
-portapapeles y a la selección primaria (clic central). Si arrastras más allá del borde superior o
-inferior, el chat se desplaza para seguir seleccionando. Un clic o una tecla quita el resaltado.
-Los botones `⧉ copiar` copian un mensaje entero, y **Shift+arrastrar** sigue usando la selección
-propia de la terminal.
+- Haz **clic** en chats, en el modelo, en los modos, en `⧉ copiar` y en `▸` para desplegar el
+  razonamiento o la salida de las herramientas. Arrastra el borde del panel lateral para cambiar su ancho.
+- **Arrastra sobre el texto** (mensajes o entrada): al soltar queda copiado al portapapeles y a la
+  selección primaria (clic central). Si pasas del borde, el chat se desplaza.
+- **Shift+arrastrar** usa la selección propia de la terminal.
 
 ## Imágenes
 
-- **Ctrl+V** pega la imagen del portapapeles (una captura de pantalla, por ejemplo).
-- **Arrastrar un archivo** a la terminal (o pegar su ruta) lo adjunta; otros archivos se etiquetan con `@`.
+- **Ctrl+V** pega la imagen del portapapeles.
+- **Arrastra un archivo** a la terminal (o pega su ruta). Las imágenes se adjuntan y los demás
+  archivos se etiquetan con `@`.
 - `@foto.png` también adjunta la imagen.
 
-En el texto aparece `[Imagen #1]`; si borras esa marca, la imagen no se envía. Formatos: PNG, JPEG,
-WebP y GIF (máx. 20 MB). Se guarda una copia en `~/.local/share/synapsis/images/` (se borra con el
-chat) y en el mensaje puedes pulsar **abrir** para verla. El modelo tiene que aceptar imágenes
-(p. ej. `gemma4`, `qwen2.5vl`, `llava` en Ollama; Claude; GPT-4o y posteriores).
-
-## Comandos: escribe `/`
-
-Al escribir `/` aparece un menú con los comandos y tus skills. Se filtra mientras escribes; ↑↓ o la
-rueda para moverte, `Tab` para completar, `Enter` (o clic) para elegir y `Esc` para cerrarlo.
-
-## Skills
-
-Una skill es una carpeta con un `SKILL.md` (cabecera con `name` y `description`, y las instrucciones
-debajo) dentro de `~/.config/synapsis/skills/`. Para usar las que ya tienes de otros programas,
-enlázalas:
-
-```sh
-mkdir -p ~/.config/synapsis/skills
-ln -s ~/.claude/skills/ryoku ~/.config/synapsis/skills/
-```
-
-Se usan **solo cuando las llamas**: `/ryoku cambia el wallpaper`. Las instrucciones de la skill van
-únicamente en ese mensaje; si no llamas a ninguna, no se envía nada extra al modelo. `/skills` lista
-las que hay. En modo agente, el modelo puede leer los archivos que la skill menciona con `read_file`.
+En el texto aparece `[Imagen #1]`; si borras esa marca, la imagen no se envía. Admite PNG, JPEG,
+WebP y GIF de hasta 20 MB. El modelo tiene que aceptar imágenes, por ejemplo `gemma4`, `qwen2.5vl` o
+`llava` en Ollama, Claude o GPT-4o.
 
 ## Etiquetar archivos: `@`
 
-Escribe `@` y aparece un buscador de archivos de la carpeta actual (respeta `.gitignore`). Filtra
-mientras escribes; `Enter`, `Tab` o clic etiqueta el archivo. Las carpetas se abren para seguir
-bajando por ellas.
+Escribe `@` y aparece un buscador de archivos de la carpeta actual, que respeta `.gitignore`:
 
 ```
 explica @src/main.rs y compáralo con @src/app.rs
 ```
 
-El contenido de los archivos etiquetados (o el listado, si es una carpeta) se envía **solo en ese
-mensaje**; en el chat se ven resaltados. Los binarios no se envían y los muy grandes se recortan.
+El contenido va **solo en ese mensaje**. Los binarios no se envían y los archivos muy grandes se recortan.
 
 ## Buscar en internet: `/web`
 
@@ -139,12 +196,12 @@ mensaje**; en el chat se ven resaltados. Los binarios no se envían y los muy gr
 /web ¿qué novedades trae la última versión de Rust?
 ```
 
-En ese mensaje el modelo recibe dos herramientas: `web_search` (busca con tu SearXNG local) y
-`web_fetch` (abre una página y la convierte en texto). Funciona en modo Chat y Agente, también con
-modelos locales. Sin `/web` no se envía nada extra. El contenido de las páginas se marca como no
-fiable y las herramientas peligrosas siguen pidiendo aprobación.
+En ese mensaje el modelo recibe `web_search` (busca con tu SearXNG local) y `web_fetch` (abre una
+página como texto). Sin `/web` no se envía nada extra. El contenido web se marca como no fiable.
 
-Si SearXNG está apagado, synapsis lo arranca con `start_command`. Configuración en `config.toml`:
+Necesita SearXNG. `./install.sh --searxng` lo instala en tu usuario, sin Docker ni sudo, como un
+servicio de systemd de usuario que solo escucha en `127.0.0.1:8888`. No arranca con el sistema:
+synapsis lo enciende cuando usas `/web`. Si ya tienes otra instancia, cámbiala en `config.toml`:
 
 ```toml
 [web]
@@ -152,78 +209,73 @@ searxng = "http://127.0.0.1:8888"
 start_command = "systemctl --user start searxng"
 ```
 
-### SearXNG sin contenedores
-
-Instalado en tu usuario (sin sudo), con un servicio de systemd de usuario que **no** arranca solo:
-
-```
-~/.local/share/searxng/{src,venv,settings.yml}
-~/.config/systemd/user/searxng.service
-```
-
-- Encender / apagar: `systemctl --user start|stop searxng`
-- Arrancar siempre al iniciar sesión: `systemctl --user enable searxng`
-- Actualizar: `git -C ~/.local/share/searxng/src pull && uv pip install --python ~/.local/share/searxng/venv -r ~/.local/share/searxng/src/requirements.txt`
-- Desinstalar: `systemctl --user stop searxng; rm -r ~/.local/share/searxng ~/.config/systemd/user/searxng.service`
-
 ## Modo shell: `!comando`
-
-Empieza el mensaje con `!` para ejecutarlo en tu shell (bash) en la carpeta actual, sin pasar por
-el modelo. La caja de texto se vuelve naranja y dice **Shell**.
 
 ```
 !git status
-!cargo build --release
 !sudo pacman -Syu --noconfirm
 !cd ~/otro-proyecto
 ```
 
-- La salida aparece en vivo y queda en el chat; el modelo la ve como contexto en tu siguiente
-  mensaje (por ejemplo: «¿por qué falló?»). `Esc` detiene el comando.
-- **sudo**: si hace falta contraseña, synapsis la pide en un diálogo enmascarado, la comprueba y se la
-  pasa a sudo con un ayudante temporal (`SUDO_ASKPASS`) en un directorio privado que se borra al
-  terminar. Nunca va en variables de entorno ni al modelo, y solo se recuerda en memoria 5 minutos.
-- `!cd carpeta` cambia la carpeta de trabajo (también la del agente).
-- No hay terminal interactiva detrás: los programas que piden confirmación necesitan su opción
-  no interactiva (`--noconfirm`, `-y`), y `vim`, `htop` o `ssh` interactivo no funcionarán aquí.
+- Se ejecuta en bash en la carpeta actual y la salida aparece en vivo.
+- El modelo la verá como contexto en tu siguiente mensaje («¿por qué falló?»).
+- **sudo** pide la contraseña en un diálogo enmascarado. No va al modelo ni a variables de entorno,
+  y solo se recuerda en memoria 5 minutos.
+- No es una terminal interactiva: usa opciones no interactivas como `-y` o `--noconfirm`.
 
 ## Modo agente
 
-Herramientas: `list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`.
-Las de solo lectura se ejecutan sin preguntar; `edit_file`, `write_file` y `bash` muestran un diálogo
-(con vista previa del diff o del comando) para **Permitir**, **Permitir siempre** (esa herramienta,
-en ese chat) o **Denegar**. Si la carpeta tiene un `AGENTS.md` (o `CLAUDE.md`), se añade al prompt.
+Las herramientas de lectura se ejecutan sin preguntar. `edit_file`, `write_file` y `bash` muestran
+una vista previa (diff o comando) para **Permitir**, **Permitir siempre** (en ese chat) o
+**Denegar**. Si la carpeta tiene un `AGENTS.md` o `CLAUDE.md`, se añade a las instrucciones.
 
-Varios chats pueden trabajar a la vez: el panel lateral marca con un spinner los que están
-respondiendo y con ⚠ los que esperan tu aprobación.
+## Skills
 
-## Datos
+Una skill es una carpeta con un `SKILL.md` dentro de `~/.config/synapsis/skills/`:
 
-- Configuración: `~/.config/synapsis/config.toml`
-- Claves guardadas con `/connect`: `~/.local/share/synapsis/auth.json`
-- Chats: `~/.local/share/synapsis/sessions/*.json`
-- Imágenes pegadas: `~/.local/share/synapsis/images/`
+```markdown
+---
+name: resumir
+description: Resume textos largos en puntos clave
+---
+Resume el texto del usuario en 3–5 puntos, en su idioma.
+```
 
-## Estructura
+Úsala con `/resumir <tu texto>`. Solo se envía cuando la llamas; `/skills` las lista.
+
+## Privacidad y datos
+
+| Qué | Dónde |
+|---|---|
+| Configuración | `~/.config/synapsis/config.toml` |
+| Claves de `/connect` | `~/.local/share/synapsis/auth.json` (permisos 600) |
+| Chats | `~/.local/share/synapsis/sessions/` |
+| Imágenes pegadas | `~/.local/share/synapsis/images/` (se borran con su chat) |
+
+synapsis no tiene telemetría. Solo se conecta a los proveedores que configures y a tu SearXNG local.
+
+## Desarrollo
+
+```sh
+cargo run --release
+cargo test                           # interfaz, ratón, formatos de cada API
+cargo test -- --ignored --nocapture  # pruebas con Ollama local (TEST_MODEL=gemma4:e4b)
+```
 
 ```
 src/
-  main.rs        argumentos, terminal, tests en vivo
-  app.rs         estado, teclado, ratón, eventos
-  ui.rs          dibujo y zonas clicables
-  markdown.rs    markdown → líneas con estilo
-  input.rs       editor multilínea
-  connect.rs     asistente /connect
-  shell.rs       modo shell (!comando) y sudo
-  skills.rs      skills (/nombre)
-  mentions.rs    @archivo
-  web.rs         /web: web_search y web_fetch
-  agent.rs       turno de chat / bucle del agente
-  tools.rs       herramientas del agente
-  session.rs     chats y su guardado
-  config.rs      configuración
-  llm/           openai.rs, anthropic.rs, ollama.rs, sse.rs
+  main.rs      argumentos y terminal      app.rs       estado, teclado, ratón
+  ui.rs        dibujo y zonas clicables   markdown.rs  markdown → líneas con estilo
+  agent.rs     bucle del agente           tools.rs     herramientas del agente
+  connect.rs   asistente /connect         shell.rs     !comando y sudo
+  images.rs    imágenes y portapapeles    mentions.rs  @archivo
+  web.rs       /web                       skills.rs    skills
+  session.rs   chats                      config.rs    configuración
+  llm/         openai.rs, anthropic.rs, ollama.rs, sse.rs
 ```
 
-Tests: `cargo test` (interfaz y ratón); `cargo test -- --ignored --nocapture` habla con Ollama local
-(`TEST_MODEL=gpt-oss:20b` para elegir otro modelo).
+Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md).
+
+## Licencia
+
+[MIT](LICENSE) © 2026 Aleksis2099

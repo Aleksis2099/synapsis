@@ -797,7 +797,7 @@ impl App {
         let text = if self.skills.is_empty() {
             format!(
                 "No hay skills. Crea carpetas con un SKILL.md en {} (o enlaza las que ya tengas: \
-                 ln -s ~/.claude/skills/ryoku {}/). Se usan escribiendo /nombre seguido de tu petición.",
+                 ln -s ~/otra/carpeta/mi-skill {}/). Se usan escribiendo /nombre seguido de tu petición.",
                 dir.display(),
                 dir.display()
             )
@@ -2234,10 +2234,10 @@ mod tests {
         let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         let root = std::env::temp_dir().join(format!("synapsis-sk-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("ryoku")).unwrap();
+        std::fs::create_dir_all(root.join("resumir")).unwrap();
         std::fs::write(
-            root.join("ryoku/SKILL.md"),
-            "---\nname: ryoku\ndescription: Personalizar el escritorio Ryoku\n---\nLee el vault primero.",
+            root.join("resumir/SKILL.md"),
+            "---\nname: resumir\ndescription: Resumir textos largos\n---\nResume en 3 puntos.",
         )
         .unwrap();
         app.skills_dir = root.clone();
@@ -2252,7 +2252,7 @@ mod tests {
         // The list scrolls: the skill is reachable with ↑ (wraps to the end).
         key(&mut app, KeyCode::Up);
         let screen = draw(&mut term, &mut app);
-        assert!(screen.contains("/ryoku") && screen.contains("Personalizar el escritorio"), "{screen}");
+        assert!(screen.contains("/resumir") && screen.contains("Resumir textos"), "{screen}");
         typ(&mut app, "mo");
         assert_eq!(app.slash_items()[0].name, "model");
         key(&mut app, KeyCode::Enter);
@@ -2272,20 +2272,20 @@ mod tests {
         app.input.clear();
 
         // Mouse: click the skill.
-        typ(&mut app, "/ry");
+        typ(&mut app, "/resu");
         draw(&mut term, &mut app);
         click(&mut app, |h| matches!(h, Hit::SlashItem(0)));
-        assert_eq!(app.input.text(), "/ryoku ");
-        typ(&mut app, "cambia el wallpaper");
+        assert_eq!(app.input.text(), "/resumir ");
+        typ(&mut app, "este artículo largo");
         key(&mut app, KeyCode::Enter);
         let m = app.cur().messages.last().unwrap().clone();
         app.stop(app.current); // don't wait for a model
-        assert_eq!(m.content, "cambia el wallpaper");
-        assert_eq!(m.skill.as_deref(), Some("ryoku"));
+        assert_eq!(m.content, "este artículo largo");
+        assert_eq!(m.skill.as_deref(), Some("resumir"));
         let sent = &prepare_history(&app.cur().messages)[0].content;
-        assert!(sent.contains("Lee el vault primero.") && sent.ends_with("cambia el wallpaper"));
+        assert!(sent.contains("Resume en 3 puntos.") && sent.ends_with("este artículo largo"));
         let screen = draw(&mut term, &mut app);
-        assert!(screen.contains("⚡") && screen.contains("ryoku  ⧉"), "{screen}");
+        assert!(screen.contains("⚡") && screen.contains("resumir  ⧉"), "{screen}");
 
         // Without skills nothing extra is sent: plain messages stay plain.
         let plain = Message::user("hola");

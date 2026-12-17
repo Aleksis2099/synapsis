@@ -1,0 +1,436 @@
+//! Tools available to the model in agent mode.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::llm::ToolSpec;
+
+const MAX_OUTPUT: usize = 30_000;
+
+pub fn specs() -> Vec<ToolSpec> {
+    let t = |name: &str, description: &str, parameters: Value| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        parameters,
+    };
+    vec![
+        t(
+            "list_dir",
+            "List the entries of a directory (directories end with '/').",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Directory path; defaults to the working directory."}
+            }}),
+        ),
+        t(
+            "glob",
+            "Find files whose path matches a glob pattern such as '**/*.rs' or 'src/*.toml'. Respects .gitignore.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern, matched against paths relative to `path`."},
+                "path": {"type": "string", "description": "Directory to search in; defaults to the working directory."}
+            }, "required": ["pattern"]}),
+        ),
+        t(
+            "grep",
+            "Search file contents with a regular expression. Returns matching lines as path:line: text. Respects .gitignore.",
+            json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Regular expression (Rust regex syntax)."},
+                "path": {"type": "string", "description": "File or directory to search; defaults to the working directory."},
+                "include": {"type": "string", "description": "Optional glob to filter files, e.g. '*.py'."},
+                "ignore_case": {"type": "boolean"}
+            }, "required": ["pattern"]}),
+        ),
+        t(
+            "read_file",
+            "Read a text file. Returns lines prefixed with their line numbers.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "description": "First line to read (1-based)."},
+                "limit": {"type": "integer", "description": "Maximum number of lines (default 2000)."}
+            }, "required": ["path"]}),
+        ),
+        t(
+            "edit_file",
+            "Replace an exact string in a file. `old_string` must match exactly (including whitespace) and be unique unless replace_all is true. Read the file first.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean"}
+            }, "required": ["path", "old_string", "new_string"]}),
+        ),
+        t(
+            "write_file",
+            "Create or overwrite a file with the given content. Parent directories are created.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            }, "required": ["path", "content"]}),
+        ),
+        t(
+            "bash",
+            "Run a shell command with bash in the working directory and return stdout, stderr and the exit code. No stdin is available; do not start interactive programs or servers that never exit.",
+            json!({"type": "object", "properties": {
+                "command": {"type": "string"},
+                "timeout_secs": {"type": "integer", "description": "Default 120, max 600."}
+            }, "required": ["command"]}),
+        ),
+    ]
+}
+
+pub fn needs_approval(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file" | "bash")
+}
+
+fn s<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    let p = p.trim();
+    if p.is_empty() || p == "." {
+        return cwd.to_path_buf();
+    }
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    let pb = PathBuf::from(p);
+    if pb.is_absolute() { pb } else { cwd.join(pb) }
+}
+
+/// One-line description of a call for the transcript.
+pub fn summarize(name: &str, args: &Value) -> String {
+    let one_line = |t: &str| {
+        let first = t.lines().next().unwrap_or_default();
+        let more = if t.lines().count() > 1 { " …" } else { "" };
+        format!("{first}{more}")
+    };
+    match name {
+        "bash" => one_line(s(args, "command")),
+        "grep" => {
+            let mut out = format!("/{}/", s(args, "pattern"));
+            if !s(args, "path").is_empty() {
+                out += &format!(" en {}", s(args, "path"));
+            }
+            if !s(args, "include").is_empty() {
+                out += &format!(" ({})", s(args, "include"));
+            }
+            out
+        }
+        "glob" => s(args, "pattern").to_string(),
+        "web_search" => format!("«{}»", s(args, "query")),
+        "web_fetch" => s(args, "url").to_string(),
+        "list_dir" => {
+            let p = s(args, "path");
+            if p.is_empty() { ".".into() } else { p.into() }
+        }
+        "write_file" => format!(
+            "{} ({} líneas)",
+            s(args, "path"),
+            s(args, "content").lines().count()
+        ),
+        _ => s(args, "path").to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    Plain,
+    Add,
+    Del,
+    Dim,
+}
+
+/// Lines shown in the approval dialog.
+pub fn preview(name: &str, args: &Value) -> Vec<(PreviewKind, String)> {
+    use PreviewKind::*;
+    let mut out = Vec::new();
+    match name {
+        "bash" => {
+            for l in s(args, "command").lines() {
+                out.push((Plain, format!("$ {l}")));
+            }
+        }
+        "edit_file" => {
+            out.push((Dim, format!("Archivo: {}", s(args, "path"))));
+            for l in s(args, "old_string").lines() {
+                out.push((Del, format!("- {l}")));
+            }
+            for l in s(args, "new_string").lines() {
+                out.push((Add, format!("+ {l}")));
+            }
+            if args.get("replace_all").and_then(Value::as_bool) == Some(true) {
+                out.push((Dim, "(todas las apariciones)".into()));
+            }
+        }
+        "write_file" => {
+            out.push((Dim, format!("Archivo: {}", s(args, "path"))));
+            for l in s(args, "content").lines() {
+                out.push((Add, format!("+ {l}")));
+            }
+        }
+        _ => out.push((Plain, serde_json::to_string_pretty(args).unwrap_or_default())),
+    }
+    out
+}
+
+fn truncate_middle(text: String) -> String {
+    if text.len() <= MAX_OUTPUT {
+        return text;
+    }
+    let mut head_end = MAX_OUTPUT / 2;
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - MAX_OUTPUT / 2;
+    while !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!(
+        "{}\n\n[… {} bytes omitidos …]\n\n{}",
+        &text[..head_end],
+        tail_start - head_end,
+        &text[tail_start..]
+    )
+}
+
+pub async fn execute(name: &str, args: Value, cwd: PathBuf) -> Result<String, String> {
+    let res = match name {
+        "bash" => bash(&args, &cwd).await,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => {
+            let name = name.to_string();
+            tokio::task::spawn_blocking(move || match name.as_str() {
+                "read_file" => read_file(&args, &cwd),
+                "write_file" => write_file(&args, &cwd),
+                "edit_file" => edit_file(&args, &cwd),
+                "list_dir" => list_dir(&args, &cwd),
+                "glob" => glob(&args, &cwd),
+                _ => grep(&args, &cwd),
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        other => Err(format!("Unknown tool: {other}")),
+    };
+    res.map(truncate_middle)
+}
+
+fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, s(args, "path"));
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.iter().take(8000).any(|&b| b == 0) {
+        return Err(format!("{} parece un archivo binario", path.display()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+    let total = text.lines().count();
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
+        let line: String = line.chars().take(2000).collect();
+        out.push_str(&format!("{:>6}\t{}\n", i + 1, line));
+    }
+    if total == 0 {
+        out.push_str("(archivo vacío)");
+    } else if offset - 1 + limit < total {
+        out.push_str(&format!(
+            "… ({} líneas más; usa offset para seguir leyendo)",
+            total - (offset - 1 + limit)
+        ));
+    }
+    Ok(out)
+}
+
+fn write_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let rel = s(args, "path");
+    if rel.is_empty() {
+        return Err("Missing `path`".into());
+    }
+    let path = resolve(cwd, rel);
+    let content = s(args, "content");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let existed = path.exists();
+    std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!(
+        "{} {} ({} líneas, {} bytes)",
+        if existed { "Sobrescrito" } else { "Creado" },
+        path.display(),
+        content.lines().count(),
+        content.len()
+    ))
+}
+
+fn edit_file(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, s(args, "path"));
+    let old = s(args, "old_string");
+    let new = s(args, "new_string");
+    let all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if old.is_empty() {
+        return Err("`old_string` is empty; use write_file to create files".into());
+    }
+    let count = text.matches(old).count();
+    if count == 0 {
+        return Err(format!(
+            "`old_string` not found in {}. Read the file again and copy the text exactly.",
+            path.display()
+        ));
+    }
+    if count > 1 && !all {
+        return Err(format!(
+            "`old_string` appears {count} times in {}. Add more context to make it unique, or set replace_all.",
+            path.display()
+        ));
+    }
+    let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+    std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+    Ok(format!("Editado {} ({} reemplazo(s))", path.display(), if all { count } else { 1 }))
+}
+
+fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
+    let path = resolve(cwd, s(args, "path"));
+    let mut entries: Vec<String> = std::fs::read_dir(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { name + "/" } else { name }
+        })
+        .collect();
+    entries.sort_by_key(|e| (!e.ends_with('/'), e.to_lowercase()));
+    let total = entries.len();
+    entries.truncate(500);
+    let mut out = entries.join("\n");
+    if total > 500 {
+        out.push_str(&format!("\n… ({} entradas más)", total - 500));
+    }
+    if out.is_empty() {
+        out = "(directorio vacío)".into();
+    }
+    Ok(out)
+}
+
+fn walker(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root).hidden(true).git_ignore(true).build()
+}
+
+fn glob(args: &Value, cwd: &Path) -> Result<String, String> {
+    let root = resolve(cwd, s(args, "path"));
+    let matcher = globset::Glob::new(s(args, "pattern"))
+        .map_err(|e| e.to_string())?
+        .compile_matcher();
+    let mut out = Vec::new();
+    for entry in walker(&root).filter_map(|e| e.ok()) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+        if matcher.is_match(rel) {
+            out.push(rel.display().to_string());
+            if out.len() >= 500 {
+                out.push("… (resultados truncados a 500)".into());
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok("Sin coincidencias".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn grep(args: &Value, cwd: &Path) -> Result<String, String> {
+    let root = resolve(cwd, s(args, "path"));
+    let re = regex::RegexBuilder::new(s(args, "pattern"))
+        .case_insensitive(args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let include = match s(args, "include") {
+        "" => None,
+        g => Some(globset::Glob::new(g).map_err(|e| e.to_string())?.compile_matcher()),
+    };
+    let base = if root.is_file() { root.parent().unwrap_or(&root).to_path_buf() } else { root.clone() };
+    let mut out = Vec::new();
+    'files: for entry in walker(&root).filter_map(|e| e.ok()) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(&base).unwrap_or(entry.path());
+        if let Some(m) = &include
+            && !m.is_match(rel)
+            && !entry.path().file_name().is_some_and(|n| m.is_match(n))
+        {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len() > 4_000_000).unwrap_or(true) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        if bytes.iter().take(8000).any(|&b| b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                let line: String = line.trim_end().chars().take(300).collect();
+                out.push(format!("{}:{}: {}", rel.display(), i + 1, line));
+                if out.len() >= 300 {
+                    out.push("… (resultados truncados a 300)".into());
+                    break 'files;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok("Sin coincidencias".into());
+    }
+    Ok(out.join("\n"))
+}
+
+async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
+    let command = s(args, "command");
+    if command.trim().is_empty() {
+        return Err("Missing `command`".into());
+    }
+    let secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600);
+    let child = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TERM", "dumb")
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar bash: {e}"))?;
+    match tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await {
+        Err(_) => Err(format!("El comando superó el tiempo límite de {secs}s y se detuvo")),
+        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("[stderr]\n");
+                text.push_str(&err);
+            }
+            let code = out.status.code().map(|c| c.to_string()).unwrap_or("señal".into());
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("[exit code: {code}]"));
+            if out.status.success() { Ok(text) } else { Err(text) }
+        }
+    }
+}

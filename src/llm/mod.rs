@@ -1,0 +1,327 @@
+//! Provider-neutral chat types and the client that dispatches to each protocol.
+
+pub mod anthropic;
+pub mod ollama;
+pub mod openai;
+pub mod sse;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{ProviderConfig, ProviderKind};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+    /// Shown in the UI only (errors, "stopped by user"…); never sent to a model.
+    Notice,
+    /// A `!command` the user ran; sent to the model as context.
+    Shell,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON text of the arguments, as the model produced it.
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+    /// Reasoning / thinking text, displayed collapsed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
+    /// Exact Anthropic content blocks of an assistant turn (thinking blocks carry
+    /// signatures that must be sent back unchanged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_blocks: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Shell messages: the command line and its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// User messages sent with `/skill`: its name (shown) and instructions (sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_body: Option<String>,
+    /// Sent with `/web`: web tools were offered for this request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
+    /// `@ruta` tags in a user message, and the file contents sent with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_body: Option<String>,
+}
+
+impl Message {
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+            reasoning: String::new(),
+            provider_blocks: Vec::new(),
+            model: None,
+            command: None,
+            exit_code: None,
+            skill: None,
+            skill_body: None,
+            web: false,
+            files: Vec::new(),
+            files_body: None,
+        }
+    }
+    pub fn shell(command: &str, output: String, exit_code: Option<i32>) -> Self {
+        let mut m = Self::new(Role::Shell, output);
+        m.command = Some(command.to_string());
+        m.exit_code = exit_code;
+        m.is_error = exit_code != Some(0);
+        m
+    }
+    /// How a shell message is shown to the model.
+    pub fn shell_as_context(&self) -> String {
+        let mut out = self.content.clone();
+        const MAX: usize = 20_000;
+        if out.len() > MAX {
+            let mut cut = out.len() - MAX;
+            while !out.is_char_boundary(cut) {
+                cut += 1;
+            }
+            out = format!("[… {cut} bytes omitted …]\n{}", &out[cut..]);
+        }
+        let code = match self.exit_code {
+            Some(c) => c.to_string(),
+            None => "none (stopped or timed out)".into(),
+        };
+        format!(
+            "[The user ran a command in their shell; output shared for context]\n$ {}\n```\n{}\n```\nexit code: {code}",
+            self.command.as_deref().unwrap_or_default(),
+            if out.trim().is_empty() { "(no output)" } else { out.trim_end() },
+        )
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(Role::User, content)
+    }
+    pub fn notice(content: impl Into<String>, is_error: bool) -> Self {
+        let mut m = Self::new(Role::Notice, content);
+        m.is_error = is_error;
+        m
+    }
+    pub fn tool_result(call: &ToolCall, content: impl Into<String>, is_error: bool) -> Self {
+        let mut m = Self::new(Role::Tool, content);
+        m.tool_call_id = Some(call.id.clone());
+        m.tool_name = Some(call.name.clone());
+        m.is_error = is_error;
+        m
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+pub struct ChatRequest {
+    pub model: String,
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Text(String),
+    Reasoning(String),
+    /// A tool call's arguments are being generated (name, bytes so far).
+    ToolProgress(String, usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+}
+
+pub struct Completion {
+    pub message: Message,
+    pub stop_reason: Option<String>,
+    pub usage: Usage,
+}
+
+pub type OnEvent<'a> = &'a (dyn Fn(StreamEvent) + Send + Sync);
+
+#[derive(Clone)]
+pub struct Client {
+    pub cfg: ProviderConfig,
+    http: reqwest::Client,
+}
+
+impl Client {
+    pub fn new(cfg: ProviderConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            // Local models can take a long time to load before the first token.
+            .read_timeout(Duration::from_secs(600))
+            .build()
+            .expect("http client");
+        Self { cfg, http }
+    }
+
+    pub fn base_url(&self) -> String {
+        let default = match self.cfg.kind {
+            ProviderKind::Openai => "https://api.openai.com/v1",
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::Ollama => "http://localhost:11434",
+        };
+        let b = if self.cfg.base_url.trim().is_empty() {
+            default
+        } else {
+            self.cfg.base_url.trim()
+        };
+        b.trim_end_matches('/').to_string()
+    }
+
+    pub async fn stream(&self, req: &ChatRequest, on: OnEvent<'_>) -> Result<Completion> {
+        match self.cfg.kind {
+            ProviderKind::Openai => openai::stream(self, &self.http, req, on).await,
+            ProviderKind::Anthropic => anthropic::stream(self, &self.http, req, on).await,
+            ProviderKind::Ollama => ollama::stream(self, &self.http, req, on).await,
+        }
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let mut models = match self.cfg.kind {
+            ProviderKind::Openai => openai::list_models(self, &self.http).await?,
+            ProviderKind::Anthropic => anthropic::list_models(self, &self.http).await?,
+            ProviderKind::Ollama => ollama::list_models(self, &self.http).await?,
+        };
+        if self.cfg.kind != ProviderKind::Anthropic {
+            models.sort();
+        }
+        Ok(models)
+    }
+}
+
+/// Turn a stored conversation into something every API accepts: drop UI notices
+/// and empty turns, drop orphan tool results, and answer tool calls that never got
+/// a result (e.g. the user stopped the agent mid-step).
+pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
+    let items: Vec<&Message> = msgs.iter().filter(|m| m.role != Role::Notice).collect();
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let m = items[i];
+        match m.role {
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                out.push(m.clone());
+                let mut seen = HashSet::new();
+                let mut j = i + 1;
+                while j < items.len() && items[j].role == Role::Tool {
+                    let t = items[j];
+                    if let Some(id) = &t.tool_call_id
+                        && m.tool_calls.iter().any(|c| &c.id == id)
+                        && seen.insert(id.clone())
+                    {
+                        out.push(t.clone());
+                    }
+                    j += 1;
+                }
+                for c in &m.tool_calls {
+                    if !seen.contains(&c.id) {
+                        out.push(Message::tool_result(c, "Tool call cancelled by the user.", true));
+                    }
+                }
+                i = j;
+                continue;
+            }
+            Role::Assistant if m.content.trim().is_empty() => {}
+            Role::Tool => {}
+            Role::Shell => out.push(Message::user(m.shell_as_context())),
+            Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() => {
+                let mut text = String::new();
+                if let Some(files) = &m.files_body {
+                    text.push_str(files);
+                    text.push('\n');
+                }
+                if let Some(body) = &m.skill_body {
+                    text.push_str(body);
+                    text.push_str("\n\n");
+                }
+                if m.web {
+                    text.push_str(crate::web::WEB_HINT);
+                    text.push_str("\n\n");
+                }
+                text.push_str(&m.content);
+                out.push(Message::user(text));
+            }
+            _ => out.push(m.clone()),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Fail with a readable message when the server answered with an error status.
+pub async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    bail!("HTTP {}: {}", status.as_u16(), error_text(&text))
+}
+
+pub fn error_text(text: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        let candidates = [
+            v.pointer("/error/message"),
+            v.get("error"),
+            v.get("message"),
+            v.get("detail"),
+        ];
+        for c in candidates.into_iter().flatten() {
+            if let Some(s) = c.as_str() {
+                return s.to_string();
+            }
+        }
+    }
+    let t = text.trim();
+    if t.is_empty() {
+        "(respuesta vacía)".into()
+    } else {
+        t.chars().take(500).collect()
+    }
+}
+
+pub fn new_call_id() -> String {
+    format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}

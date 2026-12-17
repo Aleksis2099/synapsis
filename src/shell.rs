@@ -1,0 +1,243 @@
+//! `!command`: run a command in the user's shell, streaming its output, with sudo
+//! support through a temporary SUDO_ASKPASS helper.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use regex::Regex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Long-running commands (package upgrades, builds) are allowed; Esc stops them.
+const TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub fn uses_sudo(cmd: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(^|[\s;&|(`$])sudo(\s|$)").unwrap()).is_match(cmd)
+}
+
+/// Strip ANSI escapes and resolve carriage returns (progress bars) for display.
+pub fn clean(raw: &str) -> String {
+    static ANSI: OnceLock<Regex> = OnceLock::new();
+    let re = ANSI.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-Za-z]").unwrap()
+    });
+    let text = re.replace_all(raw, "").replace("\r\n", "\n");
+    text.split('\n')
+        .map(|l| l.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A private directory holding the password and a script that prints it, for
+/// `sudo -A`. Removed when dropped (also when the command is stopped).
+struct AskPass {
+    dir: PathBuf,
+}
+
+impl AskPass {
+    fn new(password: &str) -> std::io::Result<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let base = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("synapsis-sudo-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let me = AskPass { dir };
+        let pw = me.dir.join("pw");
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pw)?;
+        f.write_all(password.as_bytes())?;
+        f.write_all(b"\n")?;
+        let mut s = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(me.script())?;
+        write!(s, "#!/bin/sh\nexec cat '{}'\n", pw.display())?;
+        Ok(me)
+    }
+
+    fn script(&self) -> PathBuf {
+        self.dir.join("askpass")
+    }
+}
+
+impl Drop for AskPass {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// True if sudo would ask for a password (no NOPASSWD rule / no cached credentials).
+pub async fn sudo_needs_password() -> bool {
+    let child = tokio::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    !matches!(tokio::time::timeout(Duration::from_secs(5), child).await, Ok(Ok(s)) if s.success())
+}
+
+pub async fn sudo_check_password(password: &str) -> bool {
+    let Ok(mut child) = tokio::process::Command::new("sudo")
+        .args(["-S", "-p", "", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{password}\n").as_bytes()).await;
+    }
+    matches!(tokio::time::timeout(Duration::from_secs(20), child.wait()).await, Ok(Ok(s)) if s.success())
+}
+
+pub struct Outcome {
+    pub output: String,
+    pub code: Option<i32>,
+    pub timed_out: bool,
+}
+
+/// Run `command` with bash in `cwd`, calling `on_chunk` with output as it arrives.
+pub async fn run(
+    command: &str,
+    cwd: &Path,
+    sudo_password: Option<&str>,
+    on_chunk: impl Fn(String),
+) -> Outcome {
+    let askpass = match sudo_password {
+        Some(pw) => match AskPass::new(pw) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                return Outcome {
+                    output: format!("no se pudo preparar sudo: {e}"),
+                    code: None,
+                    timed_out: false,
+                };
+            }
+        },
+        None => None,
+    };
+    let mut script = String::new();
+    if askpass.is_some() {
+        // Every `sudo` in the command asks the helper instead of a terminal.
+        script.push_str("sudo() { command sudo -A \"$@\"; }\n");
+    }
+    script.push_str(command);
+
+    let mut cmd = tokio::process::Command::new("bash");
+    cmd.arg("-c")
+        .arg(&script)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TERM", "dumb")
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("SYSTEMD_PAGER", "cat")
+        .kill_on_drop(true);
+    if let Some(a) = &askpass {
+        cmd.env("SUDO_ASKPASS", a.script());
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Outcome { output: format!("no se pudo ejecutar bash: {e}"), code: None, timed_out: false };
+        }
+    };
+    let mut out = child.stdout.take().expect("stdout");
+    let mut err = child.stderr.take().expect("stderr");
+    let (mut bo, mut be) = ([0u8; 8192], [0u8; 8192]);
+    let mut raw: Vec<u8> = Vec::new();
+    let (mut o_done, mut e_done) = (false, false);
+    let deadline = tokio::time::sleep(TIMEOUT);
+    tokio::pin!(deadline);
+    while !(o_done && e_done) {
+        tokio::select! {
+            r = out.read(&mut bo), if !o_done => match r {
+                Ok(0) | Err(_) => o_done = true,
+                Ok(n) => {
+                    raw.extend_from_slice(&bo[..n]);
+                    on_chunk(String::from_utf8_lossy(&bo[..n]).into_owned());
+                }
+            },
+            r = err.read(&mut be), if !e_done => match r {
+                Ok(0) | Err(_) => e_done = true,
+                Ok(n) => {
+                    raw.extend_from_slice(&be[..n]);
+                    on_chunk(String::from_utf8_lossy(&be[..n]).into_owned());
+                }
+            },
+            _ = &mut deadline => {
+                let _ = child.kill().await;
+                return Outcome {
+                    output: clean(&String::from_utf8_lossy(&raw)),
+                    code: None,
+                    timed_out: true,
+                };
+            }
+        }
+    }
+    let code = child.wait().await.ok().and_then(|s| s.code());
+    drop(askpass);
+    Outcome { output: clean(&String::from_utf8_lossy(&raw)), code, timed_out: false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_sudo() {
+        assert!(uses_sudo("sudo pacman -Syu"));
+        assert!(uses_sudo("echo x | sudo tee /etc/f"));
+        assert!(uses_sudo("ls && sudo ls"));
+        assert!(!uses_sudo("pseudocode"));
+        assert!(!uses_sudo("echo sudoku"));
+    }
+
+    #[test]
+    fn cleans_output() {
+        assert_eq!(clean("\x1b[31mrojo\x1b[0m"), "rojo");
+        assert_eq!(clean("10%\r50%\r100%\nfin"), "100%\nfin");
+    }
+
+    #[tokio::test]
+    async fn runs_and_streams() {
+        let chunks = std::sync::Mutex::new(String::new());
+        let o = run("echo hola; echo error >&2; exit 3", Path::new("/tmp"), None, |c| {
+            chunks.lock().unwrap().push_str(&c)
+        })
+        .await;
+        assert_eq!(o.code, Some(3));
+        assert!(o.output.contains("hola") && o.output.contains("error"));
+        assert!(chunks.lock().unwrap().contains("hola"));
+    }
+
+    #[tokio::test]
+    async fn askpass_helper_works_and_is_removed() {
+        // Use a fake `sudo` that runs the askpass program, as `sudo -A` would.
+        let dir = std::env::temp_dir().join(format!("synapsis-fakesudo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = run(
+            "command() { shift; \"$SUDO_ASKPASS\"; echo \"args:$*\"; }; sudo whoami; ls -d \"$(dirname \"$SUDO_ASKPASS\")\"; env | grep -c secreto || true",
+            &dir,
+            Some("secreto"),
+            |_| {},
+        )
+        .await;
+        assert!(o.output.contains("secreto"), "{}", o.output);
+        assert!(o.output.contains("args:-A whoami"), "{}", o.output);
+        // The password is not in the environment of the command.
+        assert!(o.output.trim_end().ends_with('0'), "{}", o.output);
+        let helper_dir = o.output.lines().find(|l| l.contains("synapsis-sudo-")).unwrap().trim().to_string();
+        assert!(!Path::new(&helper_dir).exists(), "helper dir must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,405 @@
+//! Configuration (~/.config/synapsis/config.toml) and app state paths.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Openai,
+    Anthropic,
+    Ollama,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Chat,
+    Agent,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Chat => "Chat",
+            Mode::Agent => "Agente",
+        }
+    }
+    pub fn toggle(self) -> Self {
+        match self {
+            Mode::Chat => Mode::Agent,
+            Mode::Agent => Mode::Chat,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub name: String,
+    #[serde(default)]
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default = "yes")]
+    pub fetch_models: bool,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// anthropic: "adaptive" (default) | "off"; ollama: "on" | "off" | unset
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// anthropic: low | medium | high | xhigh | max
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// ollama: context window in tokens
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Key saved with /connect (auth.json), filled in at load time.
+    #[serde(skip)]
+    pub saved_key: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn resolved_key(&self) -> Option<String> {
+        self.api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| {
+                self.api_key_env
+                    .as_ref()
+                    .and_then(|e| std::env::var(e).ok())
+                    .filter(|k| !k.trim().is_empty())
+            })
+            .or_else(|| self.saved_key.clone().filter(|k| !k.trim().is_empty()))
+    }
+    pub fn needs_key(&self) -> bool {
+        self.api_key.is_some() || self.api_key_env.is_some() || self.saved_key.is_some()
+    }
+    pub fn is_ready(&self) -> bool {
+        !self.needs_key() || self.resolved_key().is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub default_provider: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub default_mode: Mode,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub agent_prompt: String,
+    #[serde(default = "default_steps")]
+    pub max_agent_steps: usize,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub web: WebConfig,
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+/// `/web`: search through a local SearXNG.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebConfig {
+    #[serde(default = "default_searxng")]
+    pub searxng: String,
+    /// Run when SearXNG is not answering (empty = never start it).
+    #[serde(default = "default_searxng_start")]
+    pub start_command: String,
+}
+
+fn default_searxng() -> String {
+    "http://127.0.0.1:8888".into()
+}
+
+fn default_searxng_start() -> String {
+    "systemctl --user start searxng".into()
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { searxng: default_searxng(), start_command: default_searxng_start() }
+    }
+}
+
+fn default_steps() -> usize {
+    60
+}
+
+pub const DEFAULT_CONFIG: &str = r#"# Configuración de synapsis
+# Se crea automáticamente la primera vez. Edítala y reinicia synapsis.
+
+# Proveedor y modelo con los que empieza un chat nuevo (vacío = el último usado
+# o el primer modelo disponible).
+default_provider = ""
+default_model = ""
+# "chat" o "agent"
+default_mode = "chat"
+
+# Prompt de sistema para el modo chat (vacío = ninguno).
+system_prompt = ""
+# Instrucciones extra que se añaden al prompt del modo agente.
+agent_prompt = ""
+# Máximo de pasos (llamadas al modelo) por turno en modo agente.
+max_agent_steps = 60
+
+# Búsqueda web con /web (SearXNG local). Si no responde, se ejecuta start_command.
+[web]
+searxng = "http://127.0.0.1:8888"
+start_command = "systemctl --user start searxng"
+
+# ── Proveedores ──────────────────────────────────────────────────────────────
+# kind = "openai"    → cualquier API compatible con OpenAI (/chat/completions)
+# kind = "anthropic" → API de Claude (/v1/messages)
+# kind = "ollama"    → API nativa de Ollama (/api/chat)
+#
+# api_key_env = variable de entorno con la clave (recomendado);
+# api_key     = clave escrita aquí (evítalo si compartes el archivo).
+# models      = lista fija de modelos; además se piden a la API si fetch_models = true.
+
+[[providers]]
+name = "ollama"
+kind = "ollama"
+base_url = "http://localhost:11434"
+num_ctx = 32768
+
+[[providers]]
+name = "lmstudio"
+kind = "openai"
+base_url = "http://localhost:1234/v1"
+
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+fetch_models = false
+# thinking = "adaptive"   # "off" para modelos antiguos que no lo admiten
+# effort = "medium"       # low | medium | high | xhigh | max
+
+[[providers]]
+name = "openai"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[[providers]]
+name = "openrouter"
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[providers]]
+name = "gemini"
+kind = "openai"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+
+[[providers]]
+name = "groq"
+kind = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+
+[[providers]]
+name = "deepseek"
+kind = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[[providers]]
+name = "mistral"
+kind = "openai"
+base_url = "https://api.mistral.ai/v1"
+api_key_env = "MISTRAL_API_KEY"
+"#;
+
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
+}
+
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
+}
+
+/// The program used to be called aitui: move its folders over once.
+pub fn migrate_from_aitui() {
+    let pairs = [
+        (dirs::config_dir(), "aitui", "synapsis"),
+        (dirs::data_dir(), "aitui", "synapsis"),
+    ];
+    for (base, old, new) in pairs {
+        let Some(base) = base else { continue };
+        let (old, new) = (base.join(old), base.join(new));
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+impl Config {
+    pub fn load(path: Option<PathBuf>) -> Result<Config> {
+        let path = path.unwrap_or_else(config_path);
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            std::fs::write(&path, DEFAULT_CONFIG)
+                .with_context(|| format!("no se pudo crear {}", path.display()))?;
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("no se pudo leer {}", path.display()))?;
+        let mut cfg: Config =
+            toml::from_str(&text).with_context(|| format!("error en {}", path.display()))?;
+        cfg.path = path;
+        let keys = Auth::load();
+        for p in &mut cfg.providers {
+            p.saved_key = keys.get(&p.name).cloned();
+        }
+        Ok(cfg)
+    }
+
+    pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
+        self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// Add a provider to config.toml, or update its kind/base_url, keeping the
+    /// rest of the file (comments included) as it is. Keys never go here.
+    pub fn save_provider(&self, p: &ProviderConfig) -> Result<()> {
+        use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let mut doc: DocumentMut = text.parse().context("config.toml no es TOML válido")?;
+        let kind = format!("{:?}", p.kind).to_lowercase();
+        if !doc.contains_key("providers") {
+            doc.insert("providers", Item::ArrayOfTables(ArrayOfTables::new()));
+        }
+        let arr = doc["providers"]
+            .as_array_of_tables_mut()
+            .context("`providers` en config.toml no es una lista [[providers]]")?;
+        if let Some(t) = arr.iter_mut().find(|t| t.get("name").and_then(|v| v.as_str()) == Some(&p.name)) {
+            t["kind"] = value(kind);
+            t["base_url"] = value(p.base_url.clone());
+        } else {
+            let mut t = Table::new();
+            t["name"] = value(p.name.clone());
+            t["kind"] = value(kind);
+            t["base_url"] = value(p.base_url.clone());
+            if let Some(env) = &p.api_key_env {
+                t["api_key_env"] = value(env.clone());
+            }
+            if !p.models.is_empty() {
+                let mut a = toml_edit::Array::new();
+                for m in &p.models {
+                    a.push(m.as_str());
+                }
+                t["models"] = value(a);
+            }
+            if !p.fetch_models {
+                t["fetch_models"] = value(false);
+            }
+            if let Some(n) = p.num_ctx {
+                t["num_ctx"] = value(n as i64);
+            }
+            arr.push(t);
+        }
+        std::fs::write(&self.path, doc.to_string())
+            .with_context(|| format!("no se pudo escribir {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+/// API keys saved with /connect: ~/.local/share/synapsis/auth.json, mode 0600.
+pub struct Auth;
+
+impl Auth {
+    pub fn path() -> PathBuf {
+        data_dir().join("auth.json")
+    }
+
+    pub fn load() -> HashMap<String, String> {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set(name: &str, key: Option<&str>) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut keys = Self::load();
+        match key {
+            Some(k) => keys.insert(name.to_string(), k.to_string()),
+            None => keys.remove(name),
+        };
+        std::fs::create_dir_all(data_dir())?;
+        let path = Self::path();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("no se pudo escribir {}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(serde_json::to_string_pretty(&keys)?.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// Small persisted UI state (last model used, sidebar width…).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub sidebar_width: Option<u16>,
+    #[serde(default)]
+    pub sidebar_hidden: bool,
+}
+
+impl State {
+    fn path() -> PathBuf {
+        data_dir().join("state.json")
+    }
+    pub fn load() -> State {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) {
+        if cfg!(test) {
+            return; // tests must never touch the user's files
+        }
+        let _ = std::fs::create_dir_all(data_dir());
+        if let Ok(t) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::path(), t);
+        }
+    }
+}

@@ -1,0 +1,1986 @@
+//! Application state and event handling.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use futures::StreamExt;
+use ratatui::DefaultTerminal;
+use ratatui::layout::{Position, Rect};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::agent::{self, AppEvent, Approval, RunCtx, RunEvent};
+use crate::clipboard;
+use crate::config::{Config, Mode, State};
+use crate::connect::{self, Connect};
+use crate::input::Input;
+use crate::llm::{Client, Message, Role};
+use crate::session::{PendingApproval, Session, Streaming};
+use crate::shell;
+use crate::mentions;
+use crate::skills::{self, Skill};
+
+#[derive(Clone, Debug)]
+pub enum Hit {
+    NewSession,
+    SelectSession(usize),
+    DeleteSession(usize),
+    ToggleSidebar,
+    SetMode(Mode),
+    OpenPicker,
+    PickEntry(usize),
+    Approve(Approval),
+    Input,
+    Send,
+    Stop,
+    Copy(String),
+    ToggleExpand(usize),
+    ToggleAuto,
+    Help,
+    Divider,
+    Scrollbar,
+    Messages,
+    CloseModal,
+    ModalBody,
+    ConfirmDelete(bool),
+    ConnectPreset(usize),
+    ConnectNext,
+    ConnectBack,
+    ConnectSaveAnyway,
+    SudoSubmit,
+    SlashItem(usize),
+    MentionItem(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlashKind {
+    Command,
+    /// Needs text after it (`/cd <carpeta>`).
+    CommandArg,
+    Skill,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlashItem {
+    pub name: String,
+    pub args: &'static str,
+    pub desc: String,
+    pub kind: SlashKind,
+}
+
+const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
+    ("new", "", "Nuevo chat", SlashKind::Command),
+    ("model", "", "Elegir proveedor y modelo", SlashKind::Command),
+    ("connect", "[proveedor]", "Añadir un proveedor o su API key", SlashKind::Command),
+    ("chat", "", "Cambiar a modo chat", SlashKind::Command),
+    ("agent", "", "Cambiar a modo agente", SlashKind::Command),
+    ("auto", "", "Auto-aprobar herramientas del agente (este chat)", SlashKind::Command),
+    ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
+    ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", SlashKind::CommandArg),
+    ("skills", "", "Ver las skills instaladas", SlashKind::Command),
+    ("clear", "", "Vaciar este chat", SlashKind::Command),
+    ("help", "", "Atajos y ayuda", SlashKind::Command),
+    ("quit", "", "Salir", SlashKind::Command),
+];
+
+pub enum ModelList {
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct Picker {
+    pub filter: String,
+    pub sel: usize,
+    pub scroll: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Header,
+    Model,
+    Info,
+    /// Opens /connect (for `provider`, or the full list when empty).
+    Action,
+}
+
+pub struct PickerEntry {
+    pub kind: EntryKind,
+    pub provider: String,
+    pub model: String,
+    pub label: String,
+    pub detail: String,
+}
+
+pub enum Modal {
+    None,
+    Picker(Picker),
+    Help,
+    ConfirmDelete(usize),
+    Connect(Connect),
+    Sudo(SudoPrompt),
+}
+
+/// Password dialog for a `!sudo …` command.
+pub struct SudoPrompt {
+    pub session: String,
+    pub command: String,
+    pub field: String,
+    pub error: Option<String>,
+    pub checking: bool,
+}
+
+const SUDO_CACHE: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    Divider,
+    Scrollbar,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub state: State,
+    pub cwd: PathBuf,
+    pub sessions: Vec<Session>,
+    pub current: usize,
+    pub clients: HashMap<String, Client>,
+    pub models: HashMap<String, ModelList>,
+    pub input: Input,
+    pub modal: Modal,
+    pub hits: Vec<(Rect, Hit)>,
+    pub hover: Option<(u16, u16)>,
+    pub drag: Option<Drag>,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub sidebar_scroll: usize,
+    pub sidebar_page: usize,
+    pub status: Option<(String, Instant, bool)>,
+    pub spinner: usize,
+    pub quit: bool,
+    next_run: u64,
+    /// sudo password, in memory only, forgotten after 5 minutes without use.
+    sudo_cache: Option<(String, Instant)>,
+    pub skills: Vec<Skill>,
+    pub skills_dir: PathBuf,
+    pub slash_sel: usize,
+    pub slash_scroll: usize,
+    /// Esc hides the `/` menu until the input text changes.
+    slash_dismissed: Option<String>,
+    pub l_slash: Rect,
+    /// Files under `cwd` for the `@` menu, scanned when `@` is typed.
+    files_cache: Vec<String>,
+    files_cache_dir: PathBuf,
+    pub mention_sel: usize,
+    pub mention_scroll: usize,
+    mention_dismissed: Option<String>,
+    pub l_mention: Rect,
+    pub tx: UnboundedSender<AppEvent>,
+    rx: UnboundedReceiver<AppEvent>,
+    // Layout of the last frame, for mouse handling.
+    pub l_messages: Rect,
+    pub l_input: Rect,
+    pub l_input_text: Rect,
+    pub l_sidebar: Rect,
+    pub l_picker: Rect,
+}
+
+pub struct StartOptions {
+    pub mode: Option<Mode>,
+    pub model: Option<(String, String)>,
+}
+
+impl App {
+    pub fn new(cfg: Config, cwd: PathBuf, opts: StartOptions) -> Self {
+        let (tx, rx) = unbounded_channel();
+        let state = State::load();
+        let clients = cfg
+            .providers
+            .iter()
+            .map(|p| (p.name.clone(), Client::new(p.clone())))
+            .collect();
+
+        // Starting model: CLI flag > config default > last used.
+        let (mut provider, mut model) = (cfg.default_provider.clone(), cfg.default_model.clone());
+        if provider.is_empty() {
+            provider = state.provider.clone();
+            model = state.model.clone();
+        }
+        if let Some((p, m)) = opts.model.clone() {
+            provider = p;
+            model = m;
+        }
+        if cfg.provider(&provider).is_none() {
+            provider = cfg
+                .providers
+                .iter()
+                .find(|p| p.is_ready())
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            model.clear();
+        }
+        let mode = opts.mode.unwrap_or(cfg.default_mode);
+
+        let mut sessions = Session::load_all();
+        sessions.insert(0, Session::new(&provider, &model, mode));
+
+        let mut app = App {
+            sidebar_visible: !state.sidebar_hidden,
+            sidebar_width: state.sidebar_width.unwrap_or(30),
+            cfg,
+            state,
+            cwd,
+            sessions,
+            current: 0,
+            clients,
+            models: HashMap::new(),
+            input: Input::new(),
+            modal: Modal::None,
+            hits: Vec::new(),
+            hover: None,
+            drag: None,
+            sidebar_scroll: 0,
+            sidebar_page: 0,
+            status: None,
+            spinner: 0,
+            quit: false,
+            next_run: 1,
+            sudo_cache: None,
+            skills: skills::discover_in(&skills::skills_dir()),
+            skills_dir: skills::skills_dir(),
+            slash_sel: 0,
+            slash_scroll: 0,
+            slash_dismissed: None,
+            l_slash: Rect::default(),
+            files_cache: Vec::new(),
+            files_cache_dir: PathBuf::new(),
+            mention_sel: 0,
+            mention_scroll: 0,
+            mention_dismissed: None,
+            l_mention: Rect::default(),
+            tx,
+            rx,
+            l_messages: Rect::default(),
+            l_input: Rect::default(),
+            l_input_text: Rect::default(),
+            l_sidebar: Rect::default(),
+            l_picker: Rect::default(),
+        };
+        for s in &app.sessions {
+            if let Some(m) = s.messages.iter().rev().find(|m| m.role == Role::User) {
+                app.input.push_history(m.content.clone());
+            }
+        }
+        app.fetch_models();
+        app
+    }
+
+    pub fn cur(&self) -> &Session {
+        &self.sessions[self.current]
+    }
+
+    pub fn cur_mut(&mut self) -> &mut Session {
+        &mut self.sessions[self.current]
+    }
+
+    pub fn any_busy(&self) -> bool {
+        self.sessions.iter().any(|s| s.busy())
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, error: bool) {
+        self.status = Some((msg.into(), Instant::now(), error));
+    }
+
+    pub fn status_text(&self) -> Option<(&str, bool)> {
+        self.status
+            .as_ref()
+            .filter(|(_, t, e)| t.elapsed() < Duration::from_secs(if *e { 8 } else { 4 }))
+            .map(|(m, _, e)| (m.as_str(), *e))
+    }
+
+    // ── models ──────────────────────────────────────────────────────────────
+
+    pub fn fetch_models(&mut self) {
+        for p in &self.cfg.providers {
+            if !p.fetch_models || !p.is_ready() {
+                continue;
+            }
+            let Some(client) = self.clients.get(&p.name).cloned() else { continue };
+            self.models.insert(p.name.clone(), ModelList::Loading);
+            let tx = self.tx.clone();
+            let name = p.name.clone();
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(Duration::from_secs(20), client.list_models())
+                    .await
+                    .map_err(|_| "tiempo de espera agotado".to_string())
+                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                let _ = tx.send(AppEvent::Models { provider: name, result });
+            });
+        }
+    }
+
+    pub fn models_for(&self, provider: &str) -> Vec<String> {
+        let mut out: Vec<String> =
+            self.cfg.provider(provider).map(|p| p.models.clone()).unwrap_or_default();
+        if let Some(ModelList::Ready(list)) = self.models.get(provider) {
+            for m in list {
+                if !out.contains(m) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn picker_entries(&self) -> Vec<PickerEntry> {
+        let filter = match &self.modal {
+            Modal::Picker(p) => p.filter.to_lowercase(),
+            _ => String::new(),
+        };
+        let mut out = Vec::new();
+        let entry = |kind, provider: &str, model: &str, label: String, detail: String| PickerEntry {
+            kind,
+            provider: provider.into(),
+            model: model.into(),
+            label,
+            detail,
+        };
+        if filter.is_empty() {
+            out.push(entry(
+                EntryKind::Action,
+                "",
+                "",
+                "＋ Conectar un proveedor…  (/connect)".into(),
+                String::new(),
+            ));
+        }
+        for p in &self.cfg.providers {
+            let models: Vec<String> = self
+                .models_for(&p.name)
+                .into_iter()
+                .filter(|m| {
+                    filter.is_empty() || format!("{}/{}", p.name, m).to_lowercase().contains(&filter)
+                })
+                .collect();
+            if !filter.is_empty() && models.is_empty() && !p.name.to_lowercase().contains(&filter) {
+                continue;
+            }
+            let kind = format!("{:?}", p.kind).to_lowercase();
+            out.push(entry(EntryKind::Header, &p.name, "", p.name.clone(), kind));
+            if !p.is_ready() {
+                out.push(entry(
+                    EntryKind::Action,
+                    &p.name,
+                    "",
+                    "⚠ falta la API key — Enter o clic para conectar".into(),
+                    String::new(),
+                ));
+                continue;
+            }
+            for m in &models {
+                out.push(entry(EntryKind::Model, &p.name, m, m.clone(), String::new()));
+            }
+            match self.models.get(&p.name) {
+                Some(ModelList::Loading) => {
+                    out.push(entry(EntryKind::Info, &p.name, "", "cargando modelos…".into(), String::new()))
+                }
+                Some(ModelList::Failed(e)) => {
+                    let e: String = e.chars().take(120).collect();
+                    out.push(entry(EntryKind::Info, &p.name, "", format!("error: {e}"), String::new()))
+                }
+                _ if models.is_empty() && filter.is_empty() => out.push(entry(
+                    EntryKind::Info,
+                    &p.name,
+                    "",
+                    "sin modelos (escribe proveedor/modelo para usar uno)".into(),
+                    String::new(),
+                )),
+                _ => {}
+            }
+        }
+        // "provider/model" typed by hand.
+        if let Some((prov, model)) = filter.split_once('/')
+            && !model.is_empty()
+            && let Some(p) = self.cfg.providers.iter().find(|p| p.name.to_lowercase() == prov)
+        {
+            let typed = match &self.modal {
+                Modal::Picker(pk) => pk.filter.split_once('/').map(|x| x.1.to_string()).unwrap_or_default(),
+                _ => model.to_string(),
+            };
+            if !self.models_for(&p.name).contains(&typed) {
+                out.push(entry(EntryKind::Header, &p.name, "", "personalizado".into(), String::new()));
+                out.push(entry(
+                    EntryKind::Model,
+                    &p.name,
+                    &typed,
+                    format!("usar «{typed}» con {}", p.name),
+                    String::new(),
+                ));
+            }
+        }
+        out
+    }
+
+    fn open_picker(&mut self) {
+        let mut picker = Picker::default();
+        self.modal = Modal::Picker(Picker::default());
+        let entries = self.picker_entries();
+        let (prov, model) = (self.cur().provider.clone(), self.cur().model.clone());
+        picker.sel = entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Model && e.provider == prov && e.model == model)
+            .or_else(|| entries.iter().position(|e| e.kind == EntryKind::Model))
+            .unwrap_or(0);
+        self.modal = Modal::Picker(picker);
+    }
+
+    fn picker_move(&mut self, delta: i32) {
+        let entries = self.picker_entries();
+        let Modal::Picker(p) = &mut self.modal else { return };
+        let models: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.kind, EntryKind::Model | EntryKind::Action))
+            .map(|(i, _)| i)
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        let pos = models.iter().position(|&i| i == p.sel).unwrap_or(0) as i32;
+        let new = (pos + delta).clamp(0, models.len() as i32 - 1) as usize;
+        p.sel = models[new];
+    }
+
+    pub fn picker_select_first(&mut self) {
+        self.picker_reset_sel();
+    }
+
+    fn picker_reset_sel(&mut self) {
+        let entries = self.picker_entries();
+        if let Modal::Picker(p) = &mut self.modal {
+            p.sel = entries.iter().position(|e| e.kind == EntryKind::Model).unwrap_or(0);
+            p.scroll = 0;
+        }
+    }
+
+    fn pick(&mut self, idx: usize) {
+        let entries = self.picker_entries();
+        if let Some(e) = entries.get(idx).filter(|e| e.kind == EntryKind::Action) {
+            let target = e.provider.clone();
+            self.open_connect(Some(&target));
+            return;
+        }
+        let Some(e) = entries.get(idx).filter(|e| e.kind == EntryKind::Model) else { return };
+        let (provider, model) = (e.provider.clone(), e.model.clone());
+        self.modal = Modal::None;
+        let s = self.cur_mut();
+        s.provider = provider.clone();
+        s.model = model.clone();
+        s.save();
+        self.state.provider = provider.clone();
+        self.state.model = model.clone();
+        self.state.save();
+        self.set_status(format!("Modelo: {provider} › {model}"), false);
+    }
+
+    // ── sessions ────────────────────────────────────────────────────────────
+
+    pub fn new_session(&mut self) {
+        if self.cur().messages.is_empty() && !self.cur().busy() {
+            return;
+        }
+        let (p, m, mode) = (self.cur().provider.clone(), self.cur().model.clone(), self.cur().mode);
+        if let Some(i) = self.sessions.iter().position(|s| s.messages.is_empty() && !s.busy()) {
+            let s = self.sessions.remove(i);
+            self.sessions.insert(0, s);
+            self.sessions[0].provider = p;
+            self.sessions[0].model = m;
+            self.sessions[0].mode = mode;
+        } else {
+            self.sessions.insert(0, Session::new(&p, &m, mode));
+        }
+        self.current = 0;
+        self.sidebar_scroll = 0;
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        if idx < self.sessions.len() {
+            self.current = idx;
+            let s = self.cur_mut();
+            s.rt.unread = false;
+            s.rt.follow = true;
+            if idx < self.sidebar_scroll {
+                self.sidebar_scroll = idx;
+            } else if self.sidebar_page > 0 && idx >= self.sidebar_scroll + self.sidebar_page {
+                self.sidebar_scroll = idx + 1 - self.sidebar_page;
+            }
+        }
+    }
+
+    fn delete_session(&mut self, idx: usize) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let mut s = self.sessions.remove(idx);
+        if let Some(t) = s.rt.task.take() {
+            t.abort();
+        }
+        s.delete_file();
+        if self.sessions.is_empty() {
+            self.sessions.push(Session::new(&s.provider, &s.model, s.mode));
+        }
+        if self.current > idx || self.current >= self.sessions.len() {
+            self.current = self.current.saturating_sub(1);
+        }
+        self.set_status(format!("Chat «{}» borrado", s.display_title()), false);
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        let s = self.cur_mut();
+        s.mode = mode;
+        s.save();
+        let msg = match mode {
+            Mode::Chat => "Modo chat: el modelo solo conversa",
+            Mode::Agent => "Modo agente: el modelo puede leer, editar y ejecutar en el directorio actual",
+        };
+        self.set_status(msg, false);
+    }
+
+    fn toggle_auto(&mut self) {
+        let on = !self.cur().auto_approve();
+        self.cur().set_auto_approve(on);
+        self.set_status(
+            if on {
+                "Auto-aprobación activada: el agente no pedirá permiso en este chat"
+            } else {
+                "Auto-aprobación desactivada"
+            },
+            on,
+        );
+    }
+
+    // ── running ─────────────────────────────────────────────────────────────
+
+    fn send(&mut self) {
+        let text = self.input.text();
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        if text.starts_with('/') && self.slash_command(&text) {
+            self.input.clear();
+            return;
+        }
+        // `/web pregunta`: web tools for this message only.
+        let mut web = false;
+        let mut content = text.clone();
+        if let Some(rest) = text.strip_prefix("/web") {
+            if rest.trim().is_empty() {
+                self.input.set_text("/web ");
+                self.set_status("Escribe lo que quieres buscar después de /web", false);
+                return;
+            }
+            if rest.starts_with(char::is_whitespace) {
+                web = true;
+                content = rest.trim().to_string();
+            }
+        }
+        // `/skill petición`: the skill's instructions go with this message only.
+        let mut skill: Option<(String, String)> = None;
+        if !web && let Some(rest) = text.strip_prefix('/') {
+            let (name, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if !self.skills.iter().any(|s| s.name == name) {
+                self.skills = skills::discover_in(&self.skills_dir);
+            }
+            if let Some(sk) = self.skills.iter().find(|s| s.name == name).cloned() {
+                if msg.trim().is_empty() {
+                    self.input.set_text(&format!("/{name} "));
+                    self.set_status(format!("Escribe tu petición después de /{name}"), false);
+                    return;
+                }
+                match sk.load() {
+                    Ok(body) => skill = Some((sk.name.clone(), body)),
+                    Err(e) => {
+                        self.set_status(format!("No se pudo leer la skill {name}: {e}"), true);
+                        return;
+                    }
+                }
+                content = msg.trim().to_string();
+            }
+        }
+        if self.cur().busy() {
+            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('!') {
+            let cmd = cmd.trim().to_string();
+            if cmd.is_empty() {
+                return;
+            }
+            self.input.push_history(text.clone());
+            self.input.clear();
+            if self.current != 0 && !self.is_cd(&cmd) {
+                let s = self.sessions.remove(self.current);
+                self.sessions.insert(0, s);
+                self.current = 0;
+            }
+            self.run_shell(cmd);
+            return;
+        }
+        if self.cur().model.is_empty() {
+            self.set_status("Elige un modelo primero", true);
+            self.open_picker();
+            return;
+        }
+        let provider = self.cur().provider.clone();
+        let Some(pcfg) = self.cfg.provider(&provider) else {
+            self.set_status(format!("Proveedor desconocido: {provider}"), true);
+            return;
+        };
+        if !pcfg.is_ready() {
+            let env = pcfg.api_key_env.clone().unwrap_or_default();
+            self.set_status(format!("Falta la API key de {provider}: exporta {env}"), true);
+            return;
+        }
+        self.input.push_history(text.clone());
+        self.input.clear();
+        let tags = mentions::find(&content, &self.cwd);
+        let mut msg = Message::user(content);
+        msg.web = web;
+        if !tags.is_empty() {
+            let (body, warnings) = mentions::build_context(&tags, &self.cwd);
+            if !warnings.is_empty() {
+                self.set_status(warnings.join(" · "), true);
+            }
+            msg.files = tags;
+            msg.files_body = Some(body);
+        }
+        if let Some((name, body)) = skill {
+            msg.skill = Some(name);
+            msg.skill_body = Some(body);
+        }
+        let s = self.cur_mut();
+        s.push(msg);
+        s.save();
+        if self.current != 0 {
+            let s = self.sessions.remove(self.current);
+            self.sessions.insert(0, s);
+            self.current = 0;
+        }
+        self.start_run(self.current);
+    }
+
+    fn slash_command(&mut self, text: &str) -> bool {
+        let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+        match cmd {
+            "/new" => self.new_session(),
+            "/skills" => self.list_skills(),
+            "/model" | "/models" => self.open_picker(),
+            "/connect" | "/conectar" => self.open_connect(Some(arg)),
+            "/chat" => self.set_mode(Mode::Chat),
+            "/agent" | "/agente" => self.set_mode(Mode::Agent),
+            "/auto" => self.toggle_auto(),
+            "/help" | "/ayuda" => self.modal = Modal::Help,
+            "/quit" | "/exit" | "/salir" => self.quit = true,
+            "/clear" => {
+                if self.cur().busy() {
+                    self.set_status("No se puede limpiar mientras responde", true);
+                } else {
+                    let s = self.cur_mut();
+                    s.messages.clear();
+                    s.rt.cache.clear();
+                    s.rt.expanded.clear();
+                    s.usage = Default::default();
+                    s.delete_file();
+                }
+            }
+            "/cd" => self.change_dir(arg),
+            _ => return false,
+        }
+        true
+    }
+
+    fn list_skills(&mut self) {
+        self.skills = skills::discover_in(&self.skills_dir);
+        let dir = self.skills_dir.clone();
+        let text = if self.skills.is_empty() {
+            format!(
+                "No hay skills. Crea carpetas con un SKILL.md en {} (o enlaza las que ya tengas: \
+                 ln -s ~/.claude/skills/ryoku {}/). Se usan escribiendo /nombre seguido de tu petición.",
+                dir.display(),
+                dir.display()
+            )
+        } else {
+            let list: Vec<String> = self.skills.iter().map(|s| format!("/{}", s.name)).collect();
+            format!(
+                "Skills en {}: {}. Escribe /nombre y tu petición para usar una (solo se carga en ese mensaje).",
+                dir.display(),
+                list.join(", ")
+            )
+        };
+        let s = self.cur_mut();
+        s.push(Message::notice(text, false));
+    }
+
+    /// Items of the `/` menu for the current input (empty when it is not shown).
+    pub fn slash_items(&self) -> Vec<SlashItem> {
+        let text = self.input.text();
+        if self.input.lines.len() != 1
+            || !text.starts_with('/')
+            || text.contains(char::is_whitespace)
+            || self.slash_dismissed.as_deref() == Some(text.as_str())
+            || !matches!(self.modal, Modal::None)
+        {
+            return Vec::new();
+        }
+        let q = text[1..].to_lowercase();
+        let all = COMMANDS
+            .iter()
+            .map(|&(name, args, desc, kind)| SlashItem { name: name.into(), args, desc: desc.into(), kind })
+            .chain(self.skills.iter().map(|s| SlashItem {
+                name: s.name.clone(),
+                args: "<petición>",
+                desc: s.description.clone(),
+                kind: SlashKind::Skill,
+            }));
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for it in all {
+            let n = it.name.to_lowercase();
+            if n.starts_with(&q) {
+                first.push(it);
+            } else if n.contains(&q) || it.desc.to_lowercase().contains(&q) {
+                second.push(it);
+            }
+        }
+        first.extend(second);
+        first
+    }
+
+    /// The `@query` being typed, if the `@` menu should show.
+    fn mention_query(&self) -> Option<String> {
+        if !matches!(self.modal, Modal::None) || self.input.lines.first().is_some_and(|l| l.starts_with('!')) {
+            return None;
+        }
+        let (_, word) = self.input.current_word();
+        let q = word.strip_prefix('@')?;
+        (self.mention_dismissed.as_deref() != Some(word.as_str())).then(|| q.to_string())
+    }
+
+    pub fn mention_items(&self) -> Vec<String> {
+        match self.mention_query() {
+            Some(q) => mentions::rank(&self.files_cache, &q, 50),
+            None => Vec::new(),
+        }
+    }
+
+    fn mention_accept(&mut self, path: &str) {
+        // Folders stay open so you can keep going down into them.
+        let text = if path.ends_with('/') { format!("@{path}") } else { format!("@{path} ") };
+        self.input.replace_current_word(&text);
+        self.mention_sel = 0;
+        self.mention_scroll = 0;
+    }
+
+    fn mention_key(&mut self, k: &KeyEvent) -> bool {
+        let items = self.mention_items();
+        if items.is_empty() {
+            return false;
+        }
+        let plain = !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL);
+        self.mention_sel = self.mention_sel.min(items.len() - 1);
+        match k.code {
+            KeyCode::Up => self.mention_sel = self.mention_sel.checked_sub(1).unwrap_or(items.len() - 1),
+            KeyCode::Down => self.mention_sel = (self.mention_sel + 1) % items.len(),
+            KeyCode::Tab => {
+                let p = items[self.mention_sel].clone();
+                self.mention_accept(&p);
+            }
+            KeyCode::Enter if plain => {
+                let p = items[self.mention_sel].clone();
+                self.mention_accept(&p);
+            }
+            KeyCode::Esc => self.mention_dismissed = Some(self.input.current_word().1),
+            _ => return false,
+        }
+        true
+    }
+
+    fn slash_accept(&mut self, item: &SlashItem) {
+        match item.kind {
+            SlashKind::Command => {
+                self.input.clear();
+                self.slash_command(&format!("/{}", item.name));
+            }
+            SlashKind::CommandArg | SlashKind::Skill => self.input.set_text(&format!("/{} ", item.name)),
+        }
+    }
+
+    /// Keys for the `/` menu. Returns true if the key was used.
+    fn slash_key(&mut self, k: &KeyEvent) -> bool {
+        let items = self.slash_items();
+        if items.is_empty() {
+            return false;
+        }
+        let plain = !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL);
+        self.slash_sel = self.slash_sel.min(items.len() - 1);
+        match k.code {
+            KeyCode::Up => self.slash_sel = self.slash_sel.checked_sub(1).unwrap_or(items.len() - 1),
+            KeyCode::Down => self.slash_sel = (self.slash_sel + 1) % items.len(),
+            KeyCode::Tab => {
+                let it = &items[self.slash_sel];
+                let space = if it.kind == SlashKind::Command { "" } else { " " };
+                self.input.set_text(&format!("/{}{space}", it.name));
+            }
+            KeyCode::Enter if plain => {
+                let it = items[self.slash_sel].clone();
+                self.slash_accept(&it);
+            }
+            KeyCode::Esc => self.slash_dismissed = Some(self.input.text()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn change_dir(&mut self, target: &str) {
+        let target = target.trim();
+        let home = dirs::home_dir().unwrap_or_default();
+        let path = if target.is_empty() || target == "~" {
+            home
+        } else if let Some(rest) = target.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            self.cwd.join(target)
+        };
+        match path.canonicalize() {
+            Ok(p) if p.is_dir() => {
+                self.cwd = p;
+                let _ = std::env::set_current_dir(&self.cwd);
+                self.set_status(format!("Carpeta: {}", self.cwd.display()), false);
+            }
+            _ => self.set_status(format!("No existe la carpeta {target}"), true),
+        }
+    }
+
+    fn is_cd(&self, cmd: &str) -> bool {
+        cmd == "cd" || (cmd.starts_with("cd ") && !cmd.contains(['&', ';', '|']))
+    }
+
+    /// `!command`: `cd` changes the working folder; anything with sudo may ask
+    /// for the password first.
+    fn run_shell(&mut self, cmd: String) {
+        if self.is_cd(&cmd) {
+            self.change_dir(&cmd[2..]);
+            return;
+        }
+        let session = self.cur().id.clone();
+        if shell::uses_sudo(&cmd) {
+            if let Some(pw) = self.cached_sudo() {
+                self.start_shell(&session, cmd, Some(pw));
+                return;
+            }
+            self.set_status("Comprobando sudo…", false);
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let needs_password = shell::sudo_needs_password().await;
+                let _ = tx.send(AppEvent::SudoProbe { session, command: cmd, needs_password });
+            });
+            return;
+        }
+        self.start_shell(&session, cmd, None);
+    }
+
+    fn cached_sudo(&mut self) -> Option<String> {
+        match &mut self.sudo_cache {
+            Some((pw, at)) if at.elapsed() < SUDO_CACHE => {
+                *at = Instant::now();
+                Some(pw.clone())
+            }
+            _ => {
+                self.sudo_cache = None;
+                None
+            }
+        }
+    }
+
+    fn start_shell(&mut self, session: &str, command: String, password: Option<String>) {
+        let Some(idx) = self.sessions.iter().position(|s| s.id == session) else { return };
+        if self.sessions[idx].busy() {
+            self.set_status("Ese chat está ocupado (Esc para detener)", true);
+            return;
+        }
+        let run = self.next_run;
+        self.next_run += 1;
+        let tx = self.tx.clone();
+        let cwd = self.cwd.clone();
+        let s = &mut self.sessions[idx];
+        s.rt.run = run;
+        s.rt.stream = Some(Streaming { shell: Some(command.clone()), ..Default::default() });
+        s.rt.follow = true;
+        let sid = s.id.clone();
+        s.rt.task = Some(tokio::spawn(async move {
+            let send = |ev: RunEvent| {
+                let _ = tx.send(AppEvent::Run { session: sid.clone(), run, ev });
+            };
+            let o = shell::run(&command, &cwd, password.as_deref(), |c| send(RunEvent::Delta(c))).await;
+            let mut out = o.output;
+            if o.timed_out {
+                out.push_str("\n[detenido: superó el límite de 30 minutos]");
+            }
+            send(RunEvent::ShellDone(Message::shell(&command, out, o.code)));
+            send(RunEvent::Finished);
+        }));
+    }
+
+    fn sudo_submit(&mut self) {
+        let Modal::Sudo(p) = &mut self.modal else { return };
+        if p.checking || p.field.is_empty() {
+            return;
+        }
+        p.checking = true;
+        p.error = None;
+        let (session, command, password) = (p.session.clone(), p.command.clone(), p.field.clone());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let ok = shell::sudo_check_password(&password).await;
+            let _ = tx.send(AppEvent::SudoChecked { session, command, password, ok });
+        });
+    }
+
+    fn sudo_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Modal::Sudo(p) = &mut self.modal else { return };
+        match k.code {
+            KeyCode::Esc => {
+                self.modal = Modal::None;
+                self.set_status("Comando cancelado", false);
+            }
+            KeyCode::Enter => self.sudo_submit(),
+            _ if p.checking => {}
+            KeyCode::Backspace if ctrl => p.field.clear(),
+            KeyCode::Backspace => {
+                p.field.pop();
+            }
+            KeyCode::Char('u') if ctrl => p.field.clear(),
+            KeyCode::Char(c) if !ctrl => p.field.push(c),
+            _ => {}
+        }
+    }
+
+    fn start_run(&mut self, idx: usize) {
+        let run = self.next_run;
+        self.next_run += 1;
+        let s = &self.sessions[idx];
+        let Some(client) = self.clients.get(&s.provider).cloned() else { return };
+        let ctx = RunCtx {
+            session: s.id.clone(),
+            run,
+            client,
+            model: s.model.clone(),
+            mode: s.mode,
+            system: agent::system_prompt(s.mode, &self.cfg, &self.cwd),
+            messages: s.messages.clone(),
+            cwd: self.cwd.clone(),
+            max_steps: self.cfg.max_agent_steps,
+            allow: s.rt.allow.clone(),
+            web: {
+                // Offered for a `/web` message; kept once used so later turns stay valid.
+                let last_web = s.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| m.web);
+                let used = s.messages.iter().any(|m| m.tool_calls.iter().any(|c| crate::web::is_web_tool(&c.name)));
+                (last_web || used).then(|| self.cfg.web.clone())
+            },
+            tx: self.tx.clone(),
+        };
+        let s = &mut self.sessions[idx];
+        s.rt.run = run;
+        s.rt.stream = Some(Streaming::default());
+        s.rt.follow = true;
+        s.rt.task = Some(tokio::spawn(agent::run(ctx)));
+    }
+
+    fn stop(&mut self, idx: usize) {
+        let s = &mut self.sessions[idx];
+        let Some(task) = s.rt.task.take() else { return };
+        task.abort();
+        s.rt.approval = None;
+        if let Some(st) = s.rt.stream.as_ref()
+            && let Some(cmd) = st.shell.clone()
+        {
+            let mut out = shell::clean(&st.text);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("[detenido por el usuario]");
+            s.rt.stream = None;
+            s.push(Message::shell(&cmd, out, None));
+            s.save();
+            return;
+        }
+        if let Some(st) = s.rt.stream.take()
+            && (!st.text.trim().is_empty() || !st.reasoning.is_empty())
+        {
+            let mut m = Message::new(Role::Assistant, st.text);
+            m.reasoning = st.reasoning;
+            m.model = Some(s.model.clone());
+            s.push(m);
+        }
+        s.push(Message::notice("Detenido por el usuario", false));
+        s.save();
+    }
+
+    fn answer_approval(&mut self, a: Approval) {
+        if let Some(p) = self.cur_mut().rt.approval.take() {
+            let _ = p.reply.send(a);
+        }
+    }
+
+    fn on_app_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Models { provider, result } => {
+                match result {
+                    Ok(list) => {
+                        for s in self.sessions.iter_mut() {
+                            if s.messages.is_empty() && s.model.is_empty() && s.provider == provider {
+                                if let Some(m) = list.first() {
+                                    s.model = m.clone();
+                                }
+                            }
+                        }
+                        self.models.insert(provider, ModelList::Ready(list));
+                    }
+                    Err(e) => {
+                        self.models.insert(provider, ModelList::Failed(e));
+                    }
+                }
+                if let Modal::Picker(p) = &self.modal
+                    && p.filter.is_empty()
+                {
+                    // Keep the selection on a model entry as lists arrive.
+                    let entries = self.picker_entries();
+                    if entries.get(p.sel).is_none_or(|e| e.kind != EntryKind::Model) {
+                        self.picker_reset_sel();
+                    }
+                }
+            }
+            AppEvent::Run { session, run, ev } => self.on_run_event(&session, run, ev),
+            AppEvent::ConnectTest { attempt, result } => self.connect_test_result(attempt, result),
+            AppEvent::SudoProbe { session, command, needs_password } => {
+                self.status = None;
+                if needs_password {
+                    self.modal = Modal::Sudo(SudoPrompt {
+                        session,
+                        command,
+                        field: String::new(),
+                        error: None,
+                        checking: false,
+                    });
+                } else {
+                    self.start_shell(&session, command, None);
+                }
+            }
+            AppEvent::SudoChecked { session, command, password, ok } => {
+                if let Modal::Sudo(p) = &mut self.modal {
+                    if ok {
+                        self.modal = Modal::None;
+                        self.sudo_cache = Some((password.clone(), Instant::now()));
+                        self.start_shell(&session, command, Some(password));
+                    } else {
+                        p.checking = false;
+                        p.field.clear();
+                        p.error = Some("Contraseña incorrecta".into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_run_event(&mut self, session: &str, run: u64, ev: RunEvent) {
+        let Some(idx) = self.sessions.iter().position(|s| s.id == session) else { return };
+        let is_current = idx == self.current;
+        let s = &mut self.sessions[idx];
+        if s.rt.run != run || s.rt.task.is_none() {
+            return;
+        }
+        let stream = s.rt.stream.get_or_insert_with(Streaming::default);
+        match ev {
+            RunEvent::Delta(t) => {
+                stream.text.push_str(&t);
+                stream.tool_progress = None;
+            }
+            RunEvent::Reasoning(t) => stream.reasoning.push_str(&t),
+            RunEvent::ToolProgress(name, bytes) => stream.tool_progress = Some((name, bytes)),
+            RunEvent::AssistantDone { message, usage } => {
+                *stream = Streaming::default();
+                s.usage.input += usage.input;
+                s.usage.output += usage.output;
+                s.push(message);
+                s.save();
+            }
+            RunEvent::ToolRunning(call) => stream.running = Some(call),
+            RunEvent::ShellDone(m) => {
+                *stream = Streaming::default();
+                s.push(m);
+                s.save();
+            }
+            RunEvent::ToolResult(m) => {
+                stream.running = None;
+                s.push(m);
+                s.save();
+            }
+            RunEvent::NeedApproval { call, args, reply } => {
+                s.rt.approval =
+                    Some(PendingApproval { call, args, reply, shown_at: Instant::now() });
+                if !is_current {
+                    let t = s.display_title();
+                    self.set_status(format!("El chat «{t}» necesita tu aprobación"), true);
+                }
+            }
+            RunEvent::Notice(text, err) => {
+                s.push(Message::notice(text, err));
+                s.save();
+            }
+            RunEvent::Finished => {
+                s.rt.task = None;
+                s.rt.stream = None;
+                s.rt.approval = None;
+                s.save();
+                if !is_current {
+                    s.rt.unread = true;
+                    let t = s.display_title();
+                    self.set_status(format!("«{t}» terminó"), false);
+                }
+            }
+        }
+    }
+
+    fn copy(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let via = clipboard::copy(text);
+        self.set_status(format!("Copiado al portapapeles ({via})"), false);
+    }
+
+    // ── input events ────────────────────────────────────────────────────────
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) => self.on_key(k),
+            Event::Mouse(m) => self.on_mouse(m),
+            Event::Paste(text) => match &mut self.modal {
+                Modal::Connect(_) => self.connect_paste(&text),
+                Modal::Sudo(p) => {
+                    if !p.checking {
+                        p.field.push_str(text.trim_end_matches(['\n', '\r']));
+                    }
+                }
+                Modal::Picker(p) => {
+                    p.filter.push_str(text.trim());
+                    self.picker_reset_sel();
+                }
+                _ => self.input.insert_str(&text),
+            },
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        if k.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && k.code == KeyCode::Char('q') {
+            self.quit = true;
+            return;
+        }
+
+        if let Some(p) = &self.cur().rt.approval {
+            if p.shown_at.elapsed() < Duration::from_millis(600) {
+                return;
+            }
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Enter => {
+                    self.answer_approval(Approval::Allow)
+                }
+                KeyCode::Char('a') => self.answer_approval(Approval::AllowAlways),
+                KeyCode::Char('n') | KeyCode::Esc => self.answer_approval(Approval::Deny),
+                KeyCode::Char('c') if ctrl => self.stop(self.current),
+                _ => {}
+            }
+            return;
+        }
+
+        match &mut self.modal {
+            Modal::None => {}
+            Modal::Connect(_) => {
+                self.connect_key(k);
+                return;
+            }
+            Modal::Sudo(_) => {
+                self.sudo_key(k);
+                return;
+            }
+            Modal::Help => {
+                self.modal = Modal::None;
+                return;
+            }
+            Modal::ConfirmDelete(i) => {
+                let i = *i;
+                match k.code {
+                    KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Enter => {
+                        self.modal = Modal::None;
+                        self.delete_session(i);
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => self.modal = Modal::None,
+                    _ => {}
+                }
+                return;
+            }
+            Modal::Picker(p) => {
+                match k.code {
+                    KeyCode::Esc => self.modal = Modal::None,
+                    KeyCode::Enter => {
+                        let sel = p.sel;
+                        self.pick(sel);
+                    }
+                    KeyCode::Up => self.picker_move(-1),
+                    KeyCode::Down => self.picker_move(1),
+                    KeyCode::PageUp => self.picker_move(-10),
+                    KeyCode::PageDown => self.picker_move(10),
+                    KeyCode::Char('r') if ctrl => self.fetch_models(),
+                    KeyCode::Char('u') if ctrl => {
+                        p.filter.clear();
+                        self.picker_reset_sel();
+                    }
+                    KeyCode::Backspace => {
+                        p.filter.pop();
+                        self.picker_reset_sel();
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        p.filter.push(c);
+                        self.picker_reset_sel();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        if self.slash_key(&k) || self.mention_key(&k) {
+            return;
+        }
+        let before = self.input.text();
+        self.on_input_key(k, ctrl, alt, shift);
+        let after = self.input.text();
+        if after != before {
+            self.slash_sel = 0;
+            self.slash_scroll = 0;
+            if after == "/" {
+                self.skills = skills::discover_in(&self.skills_dir);
+            }
+            self.mention_sel = 0;
+            self.mention_scroll = 0;
+            if self.input.current_word().1 == "@" || (self.mention_query().is_some() && self.files_cache_dir != self.cwd) {
+                self.files_cache = mentions::scan(&self.cwd);
+                self.files_cache_dir = self.cwd.clone();
+            }
+        }
+    }
+
+    fn on_input_key(&mut self, k: KeyEvent, ctrl: bool, alt: bool, shift: bool) {
+        let width = self.l_input_text.width.max(10) as usize;
+        match k.code {
+            KeyCode::Esc => {
+                if self.cur().busy() {
+                    self.stop(self.current);
+                }
+            }
+            KeyCode::Char('c') if ctrl => {
+                if self.cur().busy() {
+                    self.stop(self.current);
+                } else if !self.input.is_empty() {
+                    self.input.clear();
+                } else {
+                    self.set_status("Pulsa Ctrl+Q para salir", false);
+                }
+            }
+            KeyCode::Char('n') if ctrl => self.new_session(),
+            KeyCode::Char('p') if ctrl => self.open_picker(),
+            KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
+            KeyCode::Char('o') if ctrl => self.toggle_auto(),
+            KeyCode::Char('t') if ctrl => self.set_mode(self.cur().mode.toggle()),
+            KeyCode::Char('y') if ctrl => {
+                if let Some(t) = self.cur().last_assistant_text().map(String::from) {
+                    self.copy(&t);
+                }
+            }
+            KeyCode::BackTab => self.set_mode(self.cur().mode.toggle()),
+            KeyCode::Tab => self.set_mode(self.cur().mode.toggle()),
+            KeyCode::F(1) => self.modal = Modal::Help,
+            KeyCode::Enter if shift || alt => self.input.newline(),
+            KeyCode::Char('j') if ctrl => self.input.newline(),
+            KeyCode::Enter => self.send(),
+            KeyCode::Up if alt || ctrl => self.select(self.current.saturating_sub(1)),
+            KeyCode::Down if alt || ctrl => self.select((self.current + 1).min(self.sessions.len() - 1)),
+            KeyCode::PageUp => self.scroll_messages(-(self.l_messages.height as i32 - 2).max(1)),
+            KeyCode::PageDown => self.scroll_messages((self.l_messages.height as i32 - 2).max(1)),
+            KeyCode::Home if ctrl => {
+                let s = self.cur_mut();
+                s.rt.follow = false;
+                s.rt.scroll = 0;
+            }
+            KeyCode::End if ctrl => self.cur_mut().rt.follow = true,
+            KeyCode::Backspace if ctrl || alt => self.input.delete_word_back(),
+            KeyCode::Char('w') if ctrl => self.input.delete_word_back(),
+            KeyCode::Char('h') if ctrl => self.input.delete_word_back(),
+            KeyCode::Char('u') if ctrl => self.input.kill_to_start(),
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if ctrl || alt => self.input.word_left(),
+            KeyCode::Right if ctrl || alt => self.input.word_right(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Up => {
+                if !self.input.up(width) {
+                    self.scroll_messages(-3);
+                }
+            }
+            KeyCode::Down => {
+                if !self.input.down(width) {
+                    self.scroll_messages(3);
+                }
+            }
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Char(c) if !ctrl => self.input.insert_char(c),
+            _ => {}
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.state.sidebar_hidden = !self.sidebar_visible;
+        self.state.save();
+    }
+
+    pub fn scroll_messages(&mut self, delta: i32) {
+        let rt = &mut self.cur_mut().rt;
+        if delta < 0 {
+            rt.follow = false;
+            rt.scroll = rt.scroll.min(rt.max_scroll).saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            rt.scroll = (rt.scroll + delta as usize).min(rt.max_scroll);
+            if rt.scroll >= rt.max_scroll {
+                rt.follow = true;
+            }
+        }
+    }
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(Position { x, y }))
+            .map(|(_, h)| h.clone())
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let (x, y) = (m.column, m.row);
+        self.hover = Some((x, y));
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = self.hit_at(x, y) {
+                    self.click(hit, x, y);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.drag {
+                Some(Drag::Divider) => {
+                    let w = x.saturating_sub(self.l_sidebar.x) + 1;
+                    self.sidebar_width = w.clamp(18, 70);
+                }
+                Some(Drag::Scrollbar) => self.scrollbar_jump(y),
+                None => {}
+            },
+            MouseEventKind::Up(_) => {
+                if self.drag == Some(Drag::Divider) {
+                    self.state.sidebar_width = Some(self.sidebar_width);
+                    self.state.save();
+                }
+                self.drag = None;
+            }
+            MouseEventKind::ScrollUp => self.scroll_at(x, y, -3),
+            MouseEventKind::ScrollDown => self.scroll_at(x, y, 3),
+            _ => {}
+        }
+    }
+
+    fn scroll_at(&mut self, x: u16, y: u16, delta: i32) {
+        let pos = Position { x, y };
+        if let Modal::Picker(_) = self.modal {
+            self.picker_move(delta.signum());
+            return;
+        }
+        if let Modal::Connect(c) = &mut self.modal {
+            if c.step == connect::Step::Choose {
+                let n = connect::filtered(&c.filter).len();
+                c.sel = (c.sel as i32 + delta.signum()).clamp(0, n.saturating_sub(1) as i32) as usize;
+            }
+            return;
+        }
+        if !matches!(self.modal, Modal::None) || self.cur().rt.approval.is_some() {
+            return;
+        }
+        if self.l_mention.contains(pos) && !self.mention_items().is_empty() {
+            let n = self.mention_items().len();
+            self.mention_sel = (self.mention_sel as i32 + delta.signum()).clamp(0, n as i32 - 1) as usize;
+        } else if self.l_slash.contains(pos) && !self.slash_items().is_empty() {
+            let n = self.slash_items().len();
+            self.slash_sel = (self.slash_sel as i32 + delta.signum()).clamp(0, n as i32 - 1) as usize;
+        } else if self.l_sidebar.contains(pos) {
+            let max = self.sessions.len().saturating_sub(1);
+            self.sidebar_scroll =
+                (self.sidebar_scroll as i32 + delta.signum()).clamp(0, max as i32) as usize;
+        } else if self.l_input.contains(pos) {
+            self.input.scroll = (self.input.scroll as i32 + delta.signum()).max(0) as usize;
+        } else {
+            self.scroll_messages(delta);
+        }
+    }
+
+    fn scrollbar_jump(&mut self, y: u16) {
+        let area = self.l_messages;
+        let rt = &mut self.sessions[self.current].rt;
+        if area.height < 2 {
+            return;
+        }
+        let rel = y.saturating_sub(area.y).min(area.height - 1) as usize;
+        rt.scroll = rel * rt.max_scroll / (area.height as usize - 1);
+        rt.follow = rt.scroll >= rt.max_scroll;
+    }
+
+    fn click(&mut self, hit: Hit, x: u16, y: u16) {
+        match hit {
+            Hit::NewSession => self.new_session(),
+            Hit::SelectSession(i) => self.select(i),
+            Hit::DeleteSession(i) => self.modal = Modal::ConfirmDelete(i),
+            Hit::ToggleSidebar => self.toggle_sidebar(),
+            Hit::SetMode(m) => self.set_mode(m),
+            Hit::OpenPicker => self.open_picker(),
+            Hit::PickEntry(i) => self.pick(i),
+            Hit::Approve(a) => self.answer_approval(a),
+            Hit::Input => {
+                let r = self.l_input_text;
+                if r.contains(Position { x, y }) {
+                    let vrow = (y - r.y) as usize + self.input.scroll;
+                    self.input.set_cursor_visual(r.width as usize, vrow, (x - r.x) as usize);
+                } else {
+                    self.input.end();
+                }
+            }
+            Hit::Send => self.send(),
+            Hit::Stop => self.stop(self.current),
+            Hit::Copy(text) => self.copy(&text),
+            Hit::ToggleExpand(i) => {
+                let rt = &mut self.cur_mut().rt;
+                if !rt.expanded.remove(&i) {
+                    rt.expanded.insert(i);
+                }
+                rt.cache.remove(&i);
+            }
+            Hit::ToggleAuto => self.toggle_auto(),
+            Hit::Help => self.modal = Modal::Help,
+            Hit::Divider => self.drag = Some(Drag::Divider),
+            Hit::Scrollbar => {
+                self.drag = Some(Drag::Scrollbar);
+                self.scrollbar_jump(y);
+            }
+            Hit::CloseModal => self.modal = Modal::None,
+            Hit::ConfirmDelete(yes) => {
+                if let Modal::ConfirmDelete(i) = self.modal {
+                    self.modal = Modal::None;
+                    if yes {
+                        self.delete_session(i);
+                    }
+                }
+            }
+            Hit::ConnectPreset(i) => self.connect_click_preset(i),
+            Hit::ConnectNext => self.connect_click_next(),
+            Hit::ConnectBack => self.connect_click_back(),
+            Hit::ConnectSaveAnyway => self.connect_click_save_anyway(),
+            Hit::SudoSubmit => self.sudo_submit(),
+            Hit::MentionItem(i) => {
+                if let Some(p) = self.mention_items().get(i).cloned() {
+                    self.mention_accept(&p);
+                }
+            }
+            Hit::SlashItem(i) => {
+                if let Some(it) = self.slash_items().get(i).cloned() {
+                    self.slash_accept(&it);
+                }
+            }
+            Hit::Messages | Hit::ModalBody => {}
+        }
+    }
+}
+
+pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(90));
+    let mut status_shown = false;
+    let mut dirty = true;
+    loop {
+        if dirty {
+            terminal.draw(|f| crate::ui::draw(f, &mut app))?;
+            dirty = false;
+        }
+        tokio::select! {
+            ev = events.next() => match ev {
+                Some(Ok(ev)) => { app.on_event(ev); dirty = true; }
+                Some(Err(e)) => return Err(e.into()),
+                None => break,
+            },
+            Some(ev) = app.rx.recv() => {
+                app.on_app_event(ev);
+                while let Ok(ev) = app.rx.try_recv() {
+                    app.on_app_event(ev);
+                }
+                dirty = true;
+            }
+            _ = tick.tick() => {
+                if app.any_busy() {
+                    app.spinner = app.spinner.wrapping_add(1);
+                    dirty = true;
+                }
+                // Redraw once more when a status message expires.
+                let shown = app.status_text().is_some();
+                if shown != status_shown {
+                    status_shown = shown;
+                    dirty = true;
+                }
+            }
+        }
+        if app.quit {
+            break;
+        }
+    }
+    for s in &mut app.sessions {
+        if let Some(t) = s.rt.task.take() {
+            t.abort();
+        }
+        s.save();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ToolCall;
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn draw(term: &mut Terminal<TestBackend>, app: &mut App) -> String {
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn click(app: &mut App, pred: impl Fn(&Hit) -> bool) {
+        let (r, _) = app.hits.iter().rev().find(|(_, h)| pred(h)).cloned().expect("hit not found");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    #[tokio::test]
+    async fn mouse_interactions() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::SetMode(Mode::Agent)));
+        assert_eq!(app.cur().mode, Mode::Agent);
+
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::ToggleAuto));
+        assert!(app.cur().auto_approve());
+
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::OpenPicker));
+        assert!(matches!(app.modal, Modal::Picker(_)));
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Elegir modelo"));
+        // Click outside the dialog closes it.
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 35,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Typing goes to the input; clicking inside it moves the cursor.
+        for c in "hola mundo".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        draw(&mut term, &mut app);
+        let r = app.l_input_text;
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 4,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.input.col, 4);
+
+        // Approval dialog: buttons answer the running agent.
+        let (reply, mut wait) = tokio::sync::oneshot::channel();
+        app.cur_mut().rt.approval = Some(PendingApproval {
+            call: ToolCall { id: "1".into(), name: "bash".into(), arguments: r#"{"command":"ls -la"}"#.into() },
+            args: serde_json::json!({"command": "ls -la"}),
+            reply,
+            shown_at: Instant::now() - Duration::from_secs(1),
+        });
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("Aprobación requerida") && screen.contains("$ ls -la"));
+        click(&mut app, |h| matches!(h, Hit::Approve(Approval::Deny)));
+        assert_eq!(wait.try_recv().unwrap(), Approval::Deny);
+        assert!(app.cur().rt.approval.is_none());
+
+        // Freshly shown approvals ignore keys for a moment.
+        let (reply, mut wait) = tokio::sync::oneshot::channel();
+        app.cur_mut().rt.approval = Some(PendingApproval {
+            call: ToolCall::default(),
+            args: serde_json::json!({}),
+            reply,
+            shown_at: Instant::now(),
+        });
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+        assert!(wait.try_recv().is_err());
+        assert!(app.cur().rt.approval.is_some());
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    fn typ(app: &mut App, text: &str) {
+        for c in text.chars() {
+            key(app, KeyCode::Char(c));
+        }
+    }
+    /// Process app events until the connect wizard has finished testing.
+    async fn pump(app: &mut App) {
+        loop {
+            if let Modal::Connect(c) = &app.modal
+                && c.step != crate::connect::Step::Testing
+            {
+                return;
+            }
+            let ev = tokio::time::timeout(Duration::from_secs(30), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_wizard() {
+        use crate::connect::Step;
+        let dir = std::env::temp_dir().join(format!("synapsis-connect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, crate::config::DEFAULT_CONFIG).unwrap();
+        let cfg = Config::load(Some(path.clone())).unwrap();
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+
+        // The model picker offers "connect" as its first entry.
+        typ(&mut app, "/model");
+        key(&mut app, KeyCode::Enter);
+        draw(&mut term, &mut app);
+        let entries = app.picker_entries();
+        assert_eq!(entries[0].kind, EntryKind::Action);
+        key(&mut app, KeyCode::Esc);
+
+        // /connect → search → pick "Ollama en otra máquina" with the mouse.
+        typ(&mut app, "/connect");
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Connect(_)));
+        typ(&mut app, "remota");
+        let screen = draw(&mut term, &mut app);
+        assert!(!screen.contains("Ollama en otra"), "filter should hide it: {screen}");
+        for _ in 0..6 {
+            key(&mut app, KeyCode::Backspace);
+        }
+        typ(&mut app, "otra m");
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        click(&mut app, |h| matches!(h, Hit::ConnectPreset(_)));
+
+        // Name field, then URL field.
+        let Modal::Connect(c) = &app.modal else { panic!() };
+        assert_eq!(c.step, Step::Field(crate::connect::Field::Name));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        typ(&mut app, "mi ollama");
+        key(&mut app, KeyCode::Enter);
+        let Modal::Connect(c) = &app.modal else { panic!() };
+        assert!(c.error.is_some(), "spaces must be rejected");
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        typ(&mut app, "casa");
+        key(&mut app, KeyCode::Enter);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        app.on_event(Event::Paste("http://localhost:11434\n".into()));
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        click(&mut app, |h| matches!(h, Hit::ConnectNext));
+        pump(&mut app).await;
+        let Modal::Connect(c) = &app.modal else { panic!() };
+        assert!(matches!(c.step, Step::Done(n) if n > 0), "connect failed");
+        println!("{}", draw(&mut term, &mut app));
+
+        // Saved to config.toml, comments kept, usable right away.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Configuración de synapsis"));
+        assert!(text.contains("name = \"casa\"") && text.contains("http://localhost:11434"));
+        assert!(Config::load(Some(path.clone())).unwrap().provider("casa").is_some());
+        assert!(!app.models_for("casa").is_empty());
+        key(&mut app, KeyCode::Enter);
+        let Modal::Picker(p) = &app.modal else { panic!("picker should open") };
+        assert_eq!(p.filter, "casa/");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.cur().provider, "casa");
+
+        // A server that is down: error, then "save anyway".
+        typ(&mut app, "/connect");
+        key(&mut app, KeyCode::Enter);
+        typ(&mut app, "otro compatible con openai");
+        key(&mut app, KeyCode::Enter);
+        typ(&mut app, "caido");
+        key(&mut app, KeyCode::Enter);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        typ(&mut app, "http://127.0.0.1:9/v1");
+        key(&mut app, KeyCode::Enter);
+        typ(&mut app, "sk-secreta-1234");
+        let screen = draw(&mut term, &mut app);
+        assert!(!screen.contains("sk-secreta") && screen.contains("1234"), "key must be masked");
+        // Leave the key empty instead (optional for custom servers).
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        key(&mut app, KeyCode::Enter);
+        pump(&mut app).await;
+        let Modal::Connect(c) = &app.modal else { panic!() };
+        assert!(matches!(c.step, Step::Failed(_)));
+        println!("{}", draw(&mut term, &mut app));
+        key(&mut app, KeyCode::Char('g'));
+        let Modal::Connect(c) = &app.modal else { panic!() };
+        assert_eq!(c.step, Step::Done(0));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("name = \"caido\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Process app events until the current session is idle.
+    async fn until_idle(app: &mut App) {
+        while app.cur().busy() {
+            let ev = tokio::time::timeout(Duration::from_secs(30), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_mode() {
+        use crate::llm::{Role, prepare_history};
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        typ(&mut app, "!printf 'uno\\ndos\\n'; echo fallo >&2; exit 2");
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Shell") && screen.contains("Ejecutar"), "{screen}");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.cur().busy());
+        until_idle(&mut app).await;
+        let m = app.cur().messages.last().unwrap();
+        assert_eq!(m.role, Role::Shell);
+        assert_eq!(m.exit_code, Some(2));
+        assert!(m.content.contains("uno\ndos") && m.content.contains("fallo"));
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("código de salida 2"));
+        // The model receives it as context.
+        let h = prepare_history(&app.cur().messages);
+        assert_eq!(h[0].role, Role::User);
+        assert!(h[0].content.contains("$ printf") && h[0].content.contains("exit code: 2"));
+
+        // Esc stops a long command.
+        typ(&mut app, "!echo empiezo; sleep 30");
+        key(&mut app, KeyCode::Enter);
+        let t0 = Instant::now();
+        while !app.cur().rt.stream.as_ref().is_some_and(|s| s.text.contains("empiezo")) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("ejecutando"), "{screen}");
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.cur().busy() && t0.elapsed() < Duration::from_secs(5));
+        let m = app.cur().messages.last().unwrap();
+        assert_eq!(m.exit_code, None);
+        assert!(m.content.contains("empiezo") && m.content.contains("detenido"));
+
+        // !cd changes the working folder instead of running a subshell.
+        typ(&mut app, "!cd /usr");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.cwd, std::path::PathBuf::from("/usr"));
+        typ(&mut app, "!pwd");
+        key(&mut app, KeyCode::Enter);
+        until_idle(&mut app).await;
+        assert_eq!(app.cur().messages.last().unwrap().content.trim(), "/usr");
+
+        // sudo: password dialog (without calling the real sudo).
+        let sid = app.cur().id.clone();
+        app.on_app_event(AppEvent::SudoProbe { session: sid.clone(), command: "sudo true".into(), needs_password: true });
+        assert!(matches!(app.modal, Modal::Sudo(_)));
+        typ(&mut app, "clave");
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("Contraseña de sudo") && screen.contains("•••••") && !screen.contains("clave"));
+        app.on_app_event(AppEvent::SudoChecked { session: sid, command: "sudo true".into(), password: "clave".into(), ok: false });
+        let Modal::Sudo(p) = &app.modal else { panic!() };
+        assert!(p.error.is_some() && p.field.is_empty());
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.sudo_cache.is_none());
+    }
+
+    #[tokio::test]
+    async fn slash_menu_and_skills() {
+        use crate::llm::prepare_history;
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let root = std::env::temp_dir().join(format!("synapsis-sk-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("ryoku")).unwrap();
+        std::fs::write(
+            root.join("ryoku/SKILL.md"),
+            "---\nname: ryoku\ndescription: Personalizar el escritorio Ryoku\n---\nLee el vault primero.",
+        )
+        .unwrap();
+        app.skills_dir = root.clone();
+        app.skills = crate::skills::discover_in(&root);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // "/" opens the menu with commands and skills.
+        typ(&mut app, "/");
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("Comandos y skills") && screen.contains("/model"));
+        // The list scrolls: the skill is reachable with ↑ (wraps to the end).
+        key(&mut app, KeyCode::Up);
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("/ryoku") && screen.contains("Personalizar el escritorio"), "{screen}");
+        typ(&mut app, "mo");
+        assert_eq!(app.slash_items()[0].name, "model");
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Picker(_)), "Enter runs the command");
+        assert!(app.input.is_empty());
+        key(&mut app, KeyCode::Esc);
+
+        // Esc hides it; typing again shows it.
+        typ(&mut app, "/c");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.slash_items().is_empty());
+        typ(&mut app, "d");
+        assert_eq!(app.slash_items()[0].name, "cd");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.text(), "/cd ", "commands with arguments are completed");
+        assert!(app.slash_items().is_empty());
+        app.input.clear();
+
+        // Mouse: click the skill.
+        typ(&mut app, "/ry");
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::SlashItem(0)));
+        assert_eq!(app.input.text(), "/ryoku ");
+        typ(&mut app, "cambia el wallpaper");
+        key(&mut app, KeyCode::Enter);
+        let m = app.cur().messages.last().unwrap().clone();
+        app.stop(app.current); // don't wait for a model
+        assert_eq!(m.content, "cambia el wallpaper");
+        assert_eq!(m.skill.as_deref(), Some("ryoku"));
+        let sent = &prepare_history(&app.cur().messages)[0].content;
+        assert!(sent.contains("Lee el vault primero.") && sent.ends_with("cambia el wallpaper"));
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("⚡") && screen.contains("ryoku  ⧉"), "{screen}");
+
+        // Without skills nothing extra is sent: plain messages stay plain.
+        let plain = Message::user("hola");
+        assert_eq!(prepare_history(&[plain])[0].content, "hola");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mention_files() {
+        use crate::llm::prepare_history;
+        let root = std::env::temp_dir().join(format!("synapsis-at-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() { println!(\"hola\"); }").unwrap();
+        std::fs::write(root.join("notas.txt"), "comprar pan").unwrap();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, root.clone(), opts);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        typ(&mut app, "explica @");
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("Etiquetar archivo") && screen.contains("notas.txt"));
+        // Drill into a folder: it stays open and does not list itself.
+        typ(&mut app, "sr");
+        assert_eq!(app.mention_items()[0], "src/");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.input.text(), "explica @src/");
+        assert_eq!(app.mention_items(), vec!["src/main.rs"]);
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::MentionItem(0)));
+        assert_eq!(app.input.text(), "explica @src/main.rs ");
+        assert!(app.mention_items().is_empty());
+        typ(&mut app, "y @notas.txt, gracias");
+        key(&mut app, KeyCode::Enter);
+        let m = app.cur().messages.last().unwrap().clone();
+        app.stop(app.current);
+        assert_eq!(m.files, vec!["src/main.rs", "notas.txt"]);
+        let sent = &prepare_history(&app.cur().messages)[0].content;
+        assert!(sent.contains("println!(\"hola\")") && sent.contains("comprar pan"));
+        assert!(sent.ends_with("explica @src/main.rs y @notas.txt, gracias"));
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("2 archivos"));
+
+        // Esc closes the menu; shell lines (`!`) never open it.
+        typ(&mut app, "@no");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.mention_items().is_empty());
+        app.input.clear();
+        typ(&mut app, "!git clone git@");
+        assert!(app.mention_items().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

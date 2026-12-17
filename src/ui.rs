@@ -1,0 +1,1636 @@
+//! Drawing. Every clickable thing registers a (Rect, Hit) in `app.hits`.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
+use serde_json::Value;
+
+use crate::agent::Approval;
+use crate::app::{App, EntryKind, Hit, Modal, SlashKind};
+use crate::connect::{self, Field, KeyNeed, PRESETS, Step};
+use crate::config::Auth;
+use crate::config::Mode;
+use crate::llm::{Message, Role};
+use crate::markdown::{self, Rendered, spans_w, str_w};
+use crate::session::Session;
+use crate::theme::*;
+use crate::tools::{self, PreviewKind};
+
+fn trunc(s: &str, w: usize) -> String {
+    if str_w(s) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut cur = 0;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if cur + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        cur += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn hovered(app: &App, r: Rect) -> bool {
+    app.hover.is_some_and(|(x, y)| r.contains(Position { x, y }))
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2)).max(10);
+    let h = h.min(area.height.saturating_sub(2)).max(5);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// A one-line bar built left to right, with clickable segments.
+struct Bar {
+    spans: Vec<Span<'static>>,
+    x: u16,
+    y: u16,
+    hits: Vec<(Rect, Hit)>,
+}
+
+impl Bar {
+    fn new(area: Rect) -> Self {
+        Self { spans: Vec::new(), x: area.x, y: area.y, hits: Vec::new() }
+    }
+    fn text(&mut self, s: impl Into<String>, st: Style) {
+        let s = s.into();
+        self.x += str_w(&s) as u16;
+        self.spans.push(Span::styled(s, st));
+    }
+    fn button(&mut self, app: &App, s: impl Into<String>, st: Style, hit: Hit) {
+        let s = s.into();
+        let w = str_w(&s) as u16;
+        let r = Rect { x: self.x, y: self.y, width: w, height: 1 };
+        let st = if hovered(app, r) { st.bg(HOVER) } else { st };
+        self.hits.push((r, hit));
+        self.text(s, st);
+    }
+    fn width(&self) -> u16 {
+        self.spans.iter().map(|s| str_w(&s.content) as u16).sum()
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    app.hits.clear();
+    let area = f.area();
+    let [top, main, status] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(area);
+
+    draw_top(f, app, top);
+
+    let mut chat = main;
+    app.l_sidebar = Rect::default();
+    if app.sidebar_visible && main.width >= 60 {
+        let w = app.sidebar_width.clamp(18, main.width / 2);
+        let [side, rest] =
+            Layout::horizontal([Constraint::Length(w), Constraint::Min(20)]).areas(main);
+        app.l_sidebar = side;
+        draw_sidebar(f, app, side);
+        chat = rest;
+    }
+
+    let text_w = chat.width.saturating_sub(4).max(4) as usize;
+    let rows = app.input.visual_rows(text_w).len() as u16;
+    let ih = rows.clamp(1, 10) + 2;
+    let [msgs, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(ih)]).areas(chat);
+    draw_messages(f, app, msgs);
+    draw_input(f, app, input);
+    draw_status(f, app, status);
+    app.l_slash = Rect::default();
+    app.l_mention = Rect::default();
+    if app.cur().rt.approval.is_none() {
+        draw_slash_menu(f, app, input, main);
+        draw_mention_menu(f, app, input, main);
+    }
+
+    if app.cur().rt.approval.is_some() {
+        draw_approval(f, app, area);
+    } else {
+        match app.modal {
+            Modal::Picker(_) => draw_picker(f, app, area),
+            Modal::Help => draw_help(f, app, area),
+            Modal::ConfirmDelete(i) => draw_confirm(f, app, area, i),
+            Modal::Connect(_) => draw_connect(f, app, area),
+            Modal::Sudo(_) => draw_sudo(f, app, area),
+            Modal::None => {}
+        }
+    }
+}
+
+// ── top bar ──────────────────────────────────────────────────────────────────
+
+fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
+    let s = app.cur();
+    let mut bar = Bar::new(area);
+    bar.button(app, " ☰ ", fg(DIM), Hit::ToggleSidebar);
+    bar.text("◆ synapsis ", bold(PURPLE));
+    bar.text(concat!("v", env!("CARGO_PKG_VERSION"), " "), fg(FAINT));
+    bar.text("│ ", fg(FAINT));
+    for mode in [Mode::Chat, Mode::Agent] {
+        let active = s.mode == mode;
+        let color = if mode == Mode::Chat { BLUE } else { PURPLE };
+        let st = if active {
+            Style::default().fg(PANEL).bg(color).add_modifier(Modifier::BOLD)
+        } else {
+            fg(DIM)
+        };
+        bar.button(app, format!(" {} ", mode.label()), st, Hit::SetMode(mode));
+        bar.text(" ", Style::default());
+    }
+    bar.text("│ ", fg(FAINT));
+    let model = if s.model.is_empty() {
+        " elegir modelo ▾ ".to_string()
+    } else {
+        format!(" {} › {} ▾ ", s.provider, s.model)
+    };
+    let color = if s.model.is_empty() { YELLOW } else { CYAN };
+    bar.button(app, model, fg(color), Hit::OpenPicker);
+
+    // Right side: measured first, then built at its real position so hover works.
+    let build_right = |start: Rect| {
+        let mut right = Bar::new(start);
+        if s.mode == Mode::Agent {
+            let (label, st) = if s.auto_approve() {
+                (" ⚡ auto-aprobar: sí ", bold(ORANGE))
+            } else {
+                (" ⚡ auto-aprobar: no ", fg(DIM))
+            };
+            right.button(app, label, st, Hit::ToggleAuto);
+            right.text(" ", Style::default());
+        }
+        right.button(app, " ? ayuda ", fg(DIM), Hit::Help);
+        right
+    };
+    let rw = build_right(area).width();
+    let rx = area.x + area.width.saturating_sub(rw);
+    let right = build_right(Rect { x: rx, ..area });
+
+    f.render_widget(Block::new().style(Style::default().bg(PANEL)), area);
+    f.render_widget(Paragraph::new(Line::from(bar.spans)), area);
+    let right_ok = rx > bar.x;
+    if right_ok {
+        let r = Rect { x: rx, y: area.y, width: rw, height: 1 };
+        f.render_widget(Paragraph::new(Line::from(right.spans)), r);
+    }
+    let right_hits = right.hits;
+    if right_ok {
+        app.hits.extend(right_hits);
+    }
+    app.hits.extend(bar.hits);
+}
+
+// ── sidebar ──────────────────────────────────────────────────────────────────
+
+fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::new()
+        .borders(Borders::RIGHT)
+        .border_style(fg(if app.drag.is_some() { BLUE } else { BORDER }))
+        .style(Style::default().bg(PANEL));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let divider = Rect { x: area.x + area.width - 1, y: area.y, width: 1, height: area.height };
+
+    if inner.height < 3 {
+        return;
+    }
+    let btn = Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 };
+    let st = if hovered(app, btn) { bold(GREEN).bg(HOVER) } else { bold(GREEN) };
+    f.render_widget(Paragraph::new(Line::from(Span::styled(" ＋ Nuevo chat", st))).style(st), btn);
+    app.hits.push((btn, Hit::NewSession));
+    let header = Rect { y: inner.y + 1, height: 1, ..btn };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" CHATS ({})", app.sessions.len()),
+            fg(FAINT).add_modifier(Modifier::BOLD),
+        ))),
+        header,
+    );
+
+    let list = Rect { y: inner.y + 2, height: inner.height - 2, ..inner };
+    let per_page = (list.height / 2) as usize;
+    app.sidebar_page = per_page;
+    let max_scroll = app.sessions.len().saturating_sub(per_page);
+    app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
+    let w = list.width as usize;
+    let mut hits = Vec::new();
+    for (row, i) in (app.sidebar_scroll..app.sessions.len()).take(per_page).enumerate() {
+        let s = &app.sessions[i];
+        let r = Rect { x: list.x, y: list.y + row as u16 * 2, width: list.width, height: 2 };
+        let selected = i == app.current;
+        let hov = hovered(app, r);
+        let bg = if selected { SEL } else if hov { HOVER } else { PANEL };
+        let (icon, icon_st) = if s.rt.approval.is_some() {
+            ("⚠".to_string(), bold(ORANGE))
+        } else if s.busy() {
+            (SPINNER[app.spinner % SPINNER.len()].to_string(), fg(YELLOW))
+        } else if s.rt.unread {
+            ("●".to_string(), fg(GREEN))
+        } else if s.mode == Mode::Agent {
+            ("◇".to_string(), fg(PURPLE))
+        } else {
+            ("○".to_string(), fg(DIM))
+        };
+        let show_x = selected || hov;
+        let title_w = w.saturating_sub(if show_x { 6 } else { 4 });
+        let title_st = if selected { bold(FG) } else { fg(FG) };
+        let mut l1 = vec![
+            Span::raw(" "),
+            Span::styled(icon, icon_st),
+            Span::raw(" "),
+            Span::styled(trunc(&s.display_title(), title_w), title_st),
+        ];
+        let used = spans_w(&l1);
+        if show_x && w > used + 2 {
+            l1.push(Span::raw(" ".repeat(w - used - 2)));
+            l1.push(Span::styled("✕", fg(if selected { RED } else { DIM })));
+        }
+        let when = if s.updated_at.date_naive() == chrono::Local::now().date_naive() {
+            s.updated_at.format("%H:%M").to_string()
+        } else {
+            s.updated_at.format("%d/%m").to_string()
+        };
+        let model = s.model.rsplit('/').next().unwrap_or(&s.model);
+        let l2 = Line::from(Span::styled(
+            trunc(&format!("   {} · {} · {}", when, s.mode.label().to_lowercase(), model), w),
+            fg(DIM),
+        ));
+        f.render_widget(
+            Paragraph::new(vec![Line::from(l1), l2]).style(Style::default().bg(bg)),
+            r,
+        );
+        hits.push((r, Hit::SelectSession(i)));
+        if show_x {
+            hits.push((Rect { x: r.x + r.width.saturating_sub(3), y: r.y, width: 3, height: 1 }, Hit::DeleteSession(i)));
+        }
+    }
+    app.hits.extend(hits);
+    app.hits.push((divider, Hit::Divider));
+}
+
+// ── messages ─────────────────────────────────────────────────────────────────
+
+fn gutter(color: ratatui::style::Color) -> Vec<Span<'static>> {
+    vec![Span::styled("┃ ", fg(color))]
+}
+
+fn header(r: &mut Rendered, g: &[Span<'static>], label: Vec<Span<'static>>, copy: Option<&str>) {
+    let mut l = g.to_vec();
+    l.extend(label);
+    if let Some(text) = copy.filter(|t| !t.trim().is_empty()) {
+        l.push(Span::raw("  "));
+        let x = spans_w(&l);
+        l.push(Span::styled("⧉ copiar", fg(FAINT)));
+        r.push(Line::from(l));
+        r.hit_last(x, 8, Hit::Copy(text.to_string()));
+    } else {
+        r.push(Line::from(l));
+    }
+}
+
+fn tool_call_line(r: &mut Rendered, g: &[Span<'static>], name: &str, args: &str, width: usize) {
+    let args: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    let summary = tools::summarize(name, &args);
+    let mut l = g.to_vec();
+    l.push(Span::styled("⚙ ", fg(YELLOW)));
+    l.push(Span::styled(name.to_string(), bold(YELLOW)));
+    l.push(Span::raw(" "));
+    let used = spans_w(&l);
+    l.push(Span::styled(trunc(&summary, width.saturating_sub(used)), fg(FG)));
+    r.push(Line::from(l));
+}
+
+fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: bool) -> Rendered {
+    let mut r = Rendered::default();
+    match m.role {
+        Role::User => {
+            let g = gutter(BLUE);
+            let mut label = vec![Span::styled("Tú", bold(BLUE))];
+            if m.web {
+                label.push(Span::styled("  ⌕ web", bold(CYAN)));
+            }
+            if let Some(skill) = &m.skill {
+                label.push(Span::styled(format!("  ⚡ {skill}"), bold(PURPLE)));
+            }
+            if !m.files.is_empty() {
+                let n = m.files.len();
+                label.push(Span::styled(
+                    format!("  @ {n} {}", if n == 1 { "archivo" } else { "archivos" }),
+                    bold(GREEN),
+                ));
+            }
+            header(&mut r, &g, label, Some(&m.content));
+            if m.files.is_empty() {
+                markdown::plain(&m.content, width, &g, fg(FG), &mut r);
+            } else {
+                for line in m.content.split('\n') {
+                    let spans = tag_spans(&line.replace('\t', "    "), &m.files);
+                    r.extend(markdown::wrap(spans, width, &g, &g, true));
+                }
+            }
+            r.push(Line::default());
+        }
+        Role::Assistant => {
+            let g = gutter(PURPLE);
+            if !cont {
+                let model = m.model.clone().unwrap_or_else(|| "asistente".into());
+                header(
+                    &mut r,
+                    &g,
+                    vec![Span::styled("◆ ", fg(PURPLE)), Span::styled(model, bold(PURPLE))],
+                    Some(&m.content),
+                );
+            }
+            if !m.reasoning.trim().is_empty() {
+                let n = m.reasoning.trim().lines().count();
+                let label = if expanded {
+                    "▾ Pensamiento (clic para ocultar)".to_string()
+                } else {
+                    format!("▸ Pensamiento · {n} líneas (clic para ver)")
+                };
+                let mut l = g.clone();
+                let x = spans_w(&l);
+                let w = str_w(&label);
+                l.push(Span::styled(label, italic(DIM)));
+                r.push(Line::from(l));
+                r.hit_last(x, w, Hit::ToggleExpand(idx));
+                if expanded {
+                    let mut gg = g.clone();
+                    gg.push(Span::styled("│ ", fg(FAINT)));
+                    markdown::plain(m.reasoning.trim(), width, &gg, italic(DIM), &mut r);
+                }
+            }
+            if !m.content.trim().is_empty() {
+                markdown::render(m.content.trim_end(), width, &g, fg(FG), &mut r);
+            }
+            for c in &m.tool_calls {
+                tool_call_line(&mut r, &g, &c.name, &c.arguments, width);
+            }
+            if m.tool_calls.is_empty() {
+                r.push(Line::default());
+            }
+        }
+        Role::Tool => {
+            let g = gutter(PURPLE);
+            let st = if m.is_error { fg(RED) } else { fg(DIM) };
+            let lines: Vec<&str> = m.content.trim_end().lines().collect();
+            let limit = if expanded { 400 } else { 3 };
+            if lines.is_empty() {
+                let mut l = g.clone();
+                l.push(Span::styled("  ↳ (sin salida)", st));
+                r.push(Line::from(l));
+            }
+            let body_w = width.saturating_sub(6);
+            for (i, line) in lines.iter().take(limit).enumerate() {
+                let mut first = g.clone();
+                first.push(Span::styled(if i == 0 { "  ↳ " } else { "    " }, st));
+                let mut cont_p = g.clone();
+                cont_p.push(Span::raw("    "));
+                if expanded {
+                    let line = line.replace('\t', "    ");
+                    r.extend(markdown::wrap(vec![Span::styled(line, st)], width, &first, &cont_p, false));
+                } else {
+                    first.push(Span::styled(trunc(&line.replace('\t', "    "), body_w), st));
+                    r.push(Line::from(first));
+                }
+            }
+            if lines.len() > 3 {
+                let label = if expanded && lines.len() <= limit {
+                    "▴ ocultar".to_string()
+                } else if expanded {
+                    format!("… {} líneas más · ▴ ocultar", lines.len() - limit)
+                } else {
+                    format!("… +{} líneas (clic para ver)", lines.len() - limit)
+                };
+                let mut l = g.clone();
+                l.push(Span::raw("    "));
+                let x = spans_w(&l);
+                let w = str_w(&label);
+                l.push(Span::styled(label, italic(FAINT)));
+                r.push(Line::from(l));
+                r.hit_last(x, w, Hit::ToggleExpand(idx));
+            }
+        }
+        Role::Shell => {
+            let g = gutter(ORANGE);
+            let cmd = m.command.clone().unwrap_or_default();
+            let cmd_line = cmd.lines().next().unwrap_or_default().to_string();
+            header(
+                &mut r,
+                &g,
+                vec![
+                    Span::styled("$ ", bold(ORANGE)),
+                    Span::styled(trunc(&cmd_line, width.saturating_sub(14)), bold(FG)),
+                ],
+                Some(&m.content),
+            );
+            output_lines(&mut r, &g, &m.content, expanded, 12, idx, fg(FG), width);
+            let (label, st) = match m.exit_code {
+                Some(0) => ("✓ terminado".to_string(), fg(GREEN)),
+                Some(c) => (format!("✖ código de salida {c}"), fg(RED)),
+                None => ("■ detenido".to_string(), fg(YELLOW)),
+            };
+            let mut l = g.clone();
+            l.push(Span::styled(label, st));
+            r.push(Line::from(l));
+            r.push(Line::default());
+        }
+        Role::Notice | Role::System => {
+            let color = if m.is_error { RED } else { YELLOW };
+            let g = gutter(color);
+            let mut first = g.clone();
+            first.push(Span::styled(if m.is_error { "✖ " } else { "• " }, fg(color)));
+            let mut cont_p = g.clone();
+            cont_p.push(Span::raw("  "));
+            r.extend(markdown::wrap(
+                vec![Span::styled(m.content.clone(), fg(color))],
+                width,
+                &first,
+                &cont_p,
+                true,
+            ));
+            r.push(Line::default());
+        }
+    }
+    r
+}
+
+/// Text with the `@tags` that were sent as files highlighted.
+fn tag_spans(line: &str, tags: &[String]) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    for (i, word) in line.split(' ').enumerate() {
+        if i > 0 {
+            plain.push(' ');
+        }
+        let tagged = word
+            .strip_prefix('@')
+            .is_some_and(|w| tags.iter().any(|t| w == t || w.trim_end_matches([',', ';', ':', ')', '!', '?', '.']) == t));
+        if tagged {
+            if !plain.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut plain), fg(FG)));
+            }
+            out.push(Span::styled(word.to_string(), bold(GREEN)));
+        } else {
+            plain.push_str(word);
+        }
+    }
+    if !plain.is_empty() {
+        out.push(Span::styled(plain, fg(FG)));
+    }
+    out
+}
+
+fn is_continuation(msgs: &[Message], idx: usize) -> bool {
+    msgs[..idx]
+        .iter()
+        .rev()
+        .find(|m| m.role != Role::Notice)
+        .is_some_and(|m| m.role == Role::Tool || (m.role == Role::Assistant && !m.tool_calls.is_empty()))
+}
+
+/// Command output: the first `limit` lines, or all of them when expanded.
+#[allow(clippy::too_many_arguments)]
+fn output_lines(
+    r: &mut Rendered,
+    g: &[Span<'static>],
+    text: &str,
+    expanded: bool,
+    limit: usize,
+    idx: usize,
+    st: Style,
+    width: usize,
+) {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    if lines.is_empty() {
+        let mut l = g.to_vec();
+        l.push(Span::styled("(sin salida)", italic(DIM)));
+        r.push(Line::from(l));
+        return;
+    }
+    let shown = if expanded { lines.len().min(2000) } else { limit };
+    let mut pre = g.to_vec();
+    pre.push(Span::styled("│ ", fg(FAINT)));
+    for line in lines.iter().take(shown) {
+        let line = line.replace('\t', "    ");
+        if expanded {
+            r.extend(markdown::wrap(vec![Span::styled(line, st)], width, &pre, &pre, false));
+        } else {
+            let mut l = pre.clone();
+            l.push(Span::styled(trunc(&line, width.saturating_sub(spans_w(&pre))), st));
+            r.push(Line::from(l));
+        }
+    }
+    if lines.len() > limit {
+        let label = if expanded && lines.len() <= shown {
+            "▴ ocultar".to_string()
+        } else if expanded {
+            format!("… {} líneas más · ▴ ocultar", lines.len() - shown)
+        } else {
+            format!("… +{} líneas (clic para ver todo)", lines.len() - shown)
+        };
+        let mut l = g.to_vec();
+        let x = spans_w(&l);
+        let w = str_w(&label);
+        l.push(Span::styled(label, italic(FAINT)));
+        r.push(Line::from(l));
+        r.hit_last(x, w, Hit::ToggleExpand(idx));
+    }
+}
+
+fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendered> {
+    let st = s.rt.stream.as_ref()?;
+    let spin = SPINNER[spinner % SPINNER.len()];
+    if let Some(cmd) = &st.shell {
+        let g = gutter(ORANGE);
+        let mut r = Rendered::default();
+        let cmd_line = cmd.lines().next().unwrap_or_default().to_string();
+        header(
+            &mut r,
+            &g,
+            vec![
+                Span::styled("$ ", bold(ORANGE)),
+                Span::styled(trunc(&cmd_line, width.saturating_sub(8)), bold(FG)),
+                Span::styled(format!("  {spin}"), fg(YELLOW)),
+            ],
+            None,
+        );
+        let out = crate::shell::clean(&st.text);
+        let lines: Vec<&str> = out.trim_end().lines().collect();
+        let mut pre = g.clone();
+        pre.push(Span::styled("│ ", fg(FAINT)));
+        let skip = lines.len().saturating_sub(20);
+        if skip > 0 {
+            let mut l = g.clone();
+            l.push(Span::styled(format!("… {skip} líneas anteriores"), italic(FAINT)));
+            r.push(Line::from(l));
+        }
+        for line in &lines[skip..] {
+            let mut l = pre.clone();
+            l.push(Span::styled(trunc(&line.replace('\t', "    "), width.saturating_sub(4)), fg(FG)));
+            r.push(Line::from(l));
+        }
+        let mut l = g.clone();
+        l.push(Span::styled(format!("{spin} ejecutando… (Esc para detener)"), italic(DIM)));
+        r.push(Line::from(l));
+        return Some(r);
+    }
+    let g = gutter(PURPLE);
+    let mut r = Rendered::default();
+    if !is_continuation(&s.messages, s.messages.len()) {
+        header(
+            &mut r,
+            &g,
+            vec![
+                Span::styled("◆ ", fg(PURPLE)),
+                Span::styled(s.model.clone(), bold(PURPLE)),
+                Span::styled(format!("  {spin}"), fg(YELLOW)),
+            ],
+            None,
+        );
+    }
+    if !st.reasoning.trim().is_empty() && st.text.is_empty() {
+        let mut l = g.clone();
+        l.push(Span::styled(format!("{spin} Pensando…"), italic(DIM)));
+        r.push(Line::from(l));
+        let tail: Vec<&str> = st.reasoning.trim().lines().rev().take(3).collect();
+        for line in tail.into_iter().rev() {
+            let mut l = g.clone();
+            l.push(Span::styled("│ ", fg(FAINT)));
+            let used = spans_w(&l);
+            l.push(Span::styled(trunc(line, width.saturating_sub(used)), italic(FAINT)));
+            r.push(Line::from(l));
+        }
+    }
+    if !st.text.is_empty() {
+        markdown::render(&st.text, width, &g, fg(FG), &mut r);
+    }
+    if let Some((name, bytes)) = &st.tool_progress {
+        let mut l = g.clone();
+        l.push(Span::styled("⚙ ", fg(YELLOW)));
+        l.push(Span::styled(name.clone(), bold(YELLOW)));
+        l.push(Span::styled(
+            format!("  {spin} preparando… {:.1} KB", *bytes as f64 / 1024.0),
+            fg(DIM),
+        ));
+        r.push(Line::from(l));
+    }
+    if let Some(call) = &st.running {
+        tool_call_line(&mut r, &g, &call.name, &call.arguments, width);
+        let mut l = g.clone();
+        l.push(Span::styled(format!("  {spin} ejecutando…"), fg(YELLOW)));
+        r.push(Line::from(l));
+    }
+    if let Some(p) = &s.rt.approval {
+        tool_call_line(&mut r, &g, &p.call.name, &p.call.arguments, width);
+        let mut l = g.clone();
+        l.push(Span::styled("  ⏸ esperando tu aprobación…", bold(ORANGE)));
+        r.push(Line::from(l));
+    }
+    if st.text.is_empty()
+        && st.reasoning.trim().is_empty()
+        && st.tool_progress.is_none()
+        && st.running.is_none()
+        && s.rt.approval.is_none()
+    {
+        let mut l = g.clone();
+        l.push(Span::styled(format!("{spin} pensando…"), italic(DIM)));
+        r.push(Line::from(l));
+    }
+    Some(r)
+}
+
+fn draw_welcome(f: &mut Frame, app: &mut App, area: Rect) {
+    let s = app.cur();
+    let logo = [
+        "█▀▀ ▀▄▀ █▄ █ ▄▀█ █▀█ █▀▀ █ █▀▀",
+        "▄▄█  █  █ ▀█ █▀█ █▀▀ ▄▄█ █ ▄▄█",
+    ];
+    let model = if s.model.is_empty() {
+        "elige un modelo ▾".to_string()
+    } else {
+        format!("{} › {} ▾", s.provider, s.model)
+    };
+    let mut lines: Vec<(Line<'static>, Option<Hit>)> = Vec::new();
+    for l in logo {
+        lines.push((Line::from(Span::styled(l, bold(PURPLE))), None));
+    }
+    lines.push((Line::from(Span::styled("Chat y agentes de IA en tu terminal", fg(DIM))), None));
+    lines.push((Line::default(), None));
+    lines.push((
+        Line::from(vec![Span::styled("Modelo  ", fg(DIM)), Span::styled(model, fg(CYAN))]),
+        Some(Hit::OpenPicker),
+    ));
+    let mode_st = if s.mode == Mode::Agent { bold(PURPLE) } else { bold(BLUE) };
+    lines.push((
+        Line::from(vec![
+            Span::styled("Modo    ", fg(DIM)),
+            Span::styled(s.mode.label(), mode_st),
+            Span::styled("  (Tab para cambiar)", fg(FAINT)),
+        ]),
+        Some(Hit::SetMode(s.mode.toggle())),
+    ));
+    lines.push((
+        Line::from(vec![
+            Span::styled("Carpeta ", fg(DIM)),
+            Span::styled(short_path(&app.cwd), fg(FG)),
+        ]),
+        None,
+    ));
+    lines.push((Line::default(), None));
+    for (k, d) in [
+        ("Enter", "enviar"),
+        ("Shift+Enter", "nueva línea"),
+        ("!comando", "ejecutar en la shell"),
+        ("Ctrl+P", "cambiar de modelo"),
+        ("Ctrl+N", "nuevo chat"),
+        ("F1", "todos los atajos"),
+    ] {
+        lines.push((
+            Line::from(vec![Span::styled(format!("{k:>12}  "), fg(BLUE)), Span::styled(d, fg(DIM))]),
+            None,
+        ));
+    }
+    let h = lines.len() as u16;
+    let w = 48u16.min(area.width);
+    let r = Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h.min(area.height),
+    };
+    for (i, (line, hit)) in lines.into_iter().enumerate() {
+        let lr = Rect { y: r.y + i as u16, height: 1, ..r };
+        if lr.y >= area.y + area.height {
+            break;
+        }
+        let style = if hit.is_some() && hovered(app, lr) { Style::default().bg(HOVER) } else { Style::default() };
+        f.render_widget(Paragraph::new(line).style(style), lr);
+        if let Some(hit) = hit {
+            app.hits.push((lr, hit));
+        }
+    }
+}
+
+fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
+    app.l_messages = area;
+    app.hits.push((area, Hit::Messages));
+    let content = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width.saturating_sub(3),
+        height: area.height,
+    };
+    let width = content.width as usize;
+    let spinner = app.spinner;
+    let idx = app.current;
+    if app.sessions[idx].messages.is_empty() && app.sessions[idx].rt.stream.is_none() {
+        draw_welcome(f, app, area);
+        return;
+    }
+
+    // Render (or reuse) every message.
+    {
+        let s = &mut app.sessions[idx];
+        for i in 0..s.messages.len() {
+            let exp = s.rt.expanded.contains(&i);
+            let fresh = matches!(s.rt.cache.get(&i), Some((w, e, _)) if *w as usize == width && *e == exp);
+            if !fresh {
+                let cont = s.messages[i].role == Role::Assistant && is_continuation(&s.messages, i);
+                let r = render_message(&s.messages[i], i, width, exp, cont);
+                s.rt.cache.insert(i, (width as u16, exp, r));
+            }
+        }
+    }
+    let s = &app.sessions[idx];
+    let streaming = render_streaming(s, width, spinner);
+    let blocks: Vec<&Rendered> = (0..s.messages.len())
+        .map(|i| &s.rt.cache[&i].2)
+        .chain(streaming.iter())
+        .collect();
+    let total: usize = blocks.iter().map(|b| b.lines.len()).sum();
+    let view = area.height as usize;
+    let max_scroll = total.saturating_sub(view);
+    let scroll = if s.rt.follow { max_scroll } else { s.rt.scroll.min(max_scroll) };
+
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(view);
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    for b in &blocks {
+        let n = b.lines.len();
+        if offset + n > scroll && offset < scroll + view {
+            for (li, line) in b.lines.iter().enumerate() {
+                let g = offset + li;
+                if g >= scroll && g < scroll + view {
+                    visible.push(line.clone());
+                }
+            }
+            for h in &b.hits {
+                let g = offset + h.line;
+                if g >= scroll && g < scroll + view {
+                    let y = content.y + (g - scroll) as u16;
+                    let x0 = content.x + h.x0.min(content.width);
+                    let w = h.x1.min(content.width).saturating_sub(h.x0.min(content.width));
+                    if w > 0 {
+                        hits.push((Rect { x: x0, y, width: w, height: 1 }, h.hit.clone()));
+                    }
+                }
+            }
+        }
+        offset += n;
+        if offset >= scroll + view {
+            break;
+        }
+    }
+    drop(blocks);
+
+    // Hover underline for clickable spans.
+    f.render_widget(Paragraph::new(visible), content);
+    for (r, _) in &hits {
+        if hovered(app, *r) {
+            f.buffer_mut().set_style(*r, Style::default().fg(CYAN).add_modifier(Modifier::UNDERLINED));
+        }
+    }
+
+    if total > view {
+        let bar = Rect { x: area.x + area.width - 1, y: area.y, width: 1, height: area.height };
+        let mut state = ScrollbarState::new(max_scroll + 1).position(scroll).viewport_content_length(view);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(fg(FAINT))
+                .thumb_symbol("┃")
+                .thumb_style(fg(if app.drag.is_some() { BLUE } else { DIM })),
+            bar,
+            &mut state,
+        );
+        hits.push((Rect { x: bar.x.saturating_sub(1), width: 2, ..bar }, Hit::Scrollbar));
+        if !s.rt.follow {
+            let label = " ↓ nuevo abajo · End ";
+            let w = str_w(label) as u16;
+            let r = Rect {
+                x: area.x + area.width.saturating_sub(w + 3),
+                y: area.y + area.height - 1,
+                width: w,
+                height: 1,
+            };
+            if s.busy() {
+                f.render_widget(Paragraph::new(Span::styled(label, Style::default().fg(PANEL).bg(BLUE))), r);
+            }
+        }
+    }
+    let s = &mut app.sessions[idx];
+    s.rt.max_scroll = max_scroll;
+    s.rt.scroll = scroll;
+    app.hits.extend(hits);
+}
+
+// ── input ────────────────────────────────────────────────────────────────────
+
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
+    app.l_input = area;
+    let s = app.cur();
+    let busy = s.busy();
+    let mode = s.mode;
+    let shell_mode = app.input.lines.first().is_some_and(|l| l.starts_with('!'));
+    let color = if shell_mode {
+        ORANGE
+    } else if mode == Mode::Agent {
+        PURPLE
+    } else {
+        BLUE
+    };
+    let label = if shell_mode { "Shell" } else { mode.label() };
+    let title = Line::from(vec![
+        Span::styled("─ ", fg(color)),
+        Span::styled(format!("{label} "), bold(color)),
+    ]);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(color))
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let text = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height };
+    app.l_input_text = text;
+    app.hits.push((area, Hit::Input));
+
+    let w = text.width.max(2) as usize;
+    let h = text.height.max(1) as usize;
+    app.input.ensure_visible(w, h);
+    if app.input.is_empty() {
+        let hint = if mode == Mode::Agent {
+            "Pide algo al agente… (puede leer, editar y ejecutar en esta carpeta)"
+        } else {
+            "Escribe un mensaje…"
+        };
+        f.render_widget(Paragraph::new(Span::styled(trunc(hint, w), italic(FAINT))), text);
+    } else {
+        let rows = app.input.visual_rows(w);
+        let lines: Vec<Line> = rows
+            .iter()
+            .skip(app.input.scroll)
+            .take(h)
+            .map(|&(li, s, e)| {
+                Line::from(app.input.lines[li].chars().skip(s).take(e - s).collect::<String>())
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines).style(fg(FG)), text);
+    }
+    let modal_open = !matches!(app.modal, Modal::None) || app.cur().rt.approval.is_some();
+    if !modal_open {
+        let (vr, x) = app.input.cursor_visual(w);
+        if vr >= app.input.scroll && vr < app.input.scroll + h {
+            f.set_cursor_position(Position {
+                x: text.x + x as u16,
+                y: text.y + (vr - app.input.scroll) as u16,
+            });
+        }
+    }
+
+    // Hints on the top border, button on the bottom border.
+    let hint = if shell_mode {
+        " Enter ejecutar en la shell · el modelo verá la salida "
+    } else {
+        " Enter enviar · ⇧Enter nueva línea · ! para la shell "
+    };
+    let hw = str_w(hint) as u16;
+    if area.width > hw + 20 {
+        let r = Rect { x: area.x + area.width - hw - 2, y: area.y, width: hw, height: 1 };
+        f.render_widget(Paragraph::new(Span::styled(hint, fg(FAINT))), r);
+    }
+    let (label, st, hit) = if busy {
+        (" ■ Detener (Esc) ", Style::default().fg(PANEL).bg(RED).add_modifier(Modifier::BOLD), Hit::Stop)
+    } else {
+        (
+            if shell_mode { " ➤ Ejecutar " } else { " ➤ Enviar " },
+            Style::default().fg(PANEL).bg(color).add_modifier(Modifier::BOLD),
+            Hit::Send,
+        )
+    };
+    let bw = str_w(label) as u16;
+    if area.width > bw + 4 {
+        let r = Rect { x: area.x + area.width - bw - 2, y: area.y + area.height - 1, width: bw, height: 1 };
+        let st = if hovered(app, r) { st.add_modifier(Modifier::REVERSED) } else { st };
+        f.render_widget(Paragraph::new(Span::styled(label, st)), r);
+        app.hits.push((r, hit));
+    }
+}
+
+// ── status bar ───────────────────────────────────────────────────────────────
+
+fn short_path(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    match dirs::home_dir() {
+        Some(home) if s.starts_with(&home.display().to_string()) => {
+            format!("~{}", &s[home.display().to_string().len()..])
+        }
+        _ => s,
+    }
+}
+
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
+    f.render_widget(Block::new().style(Style::default().bg(PANEL)), area);
+    let s = app.cur();
+    let right = format!(
+        " ↑{} ↓{} tokens │ {} ",
+        fmt_tokens(s.usage.input),
+        fmt_tokens(s.usage.output),
+        short_path(&app.cwd)
+    );
+    let rw = (str_w(&right) as u16).min(area.width / 2);
+    let left_w = area.width.saturating_sub(rw) as usize;
+    let left = match app.status_text() {
+        Some((msg, err)) => Span::styled(
+            trunc(&format!(" {msg}"), left_w),
+            if err { bold(RED) } else { fg(GREEN) },
+        ),
+        None => {
+            let hint = if s.busy() {
+                " Esc detener · Ctrl+N otro chat mientras tanto · F1 ayuda"
+            } else {
+                 " / comandos · ! shell · Tab modo · Ctrl+P modelo · Ctrl+N nuevo · Ctrl+B panel · F1 ayuda · Ctrl+Q salir"
+            };
+            Span::styled(trunc(hint, left_w), fg(DIM))
+        }
+    };
+    f.render_widget(Paragraph::new(left), area);
+    let r = Rect { x: area.x + area.width - rw, y: area.y, width: rw, height: 1 };
+    f.render_widget(Paragraph::new(Span::styled(trunc(&right, rw as usize), fg(DIM))), r);
+}
+
+// ── modals ───────────────────────────────────────────────────────────────────
+
+fn modal_block(title: &str, color: ratatui::style::Color) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(color))
+        .title(Line::from(Span::styled(format!(" {title} "), bold(color))))
+        .style(Style::default().bg(PANEL2))
+}
+
+fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
+    let entries = app.picker_entries();
+    let rect = centered(area, (area.width * 7 / 10).max(50), (area.height * 7 / 10).max(14));
+    app.hits.push((area, Hit::CloseModal));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let block = modal_block("Elegir modelo", BLUE).title_bottom(
+        Line::from(Span::styled(
+            " ↑↓ mover · Enter elegir · Esc cerrar · Ctrl+R recargar · escribe proveedor/modelo para uno propio ",
+            fg(DIM),
+        ))
+        .right_aligned(),
+    );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height < 4 {
+        return;
+    }
+    let Modal::Picker(p) = &mut app.modal else { return };
+    let search = Line::from(vec![
+        Span::styled(" Buscar: ", fg(DIM)),
+        Span::styled(p.filter.clone(), bold(FG)),
+        Span::styled("▏", fg(BLUE)),
+    ]);
+    f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });
+    f.render_widget(
+        Paragraph::new(Span::styled("─".repeat(inner.width as usize), fg(BORDER))),
+        Rect { y: inner.y + 1, height: 1, ..inner },
+    );
+    let list = Rect { y: inner.y + 2, height: inner.height - 2, ..inner };
+    let h = list.height as usize;
+    if p.sel < p.scroll {
+        p.scroll = p.sel.saturating_sub(1);
+    } else if p.sel >= p.scroll + h {
+        p.scroll = p.sel + 1 - h;
+    }
+    p.scroll = p.scroll.min(entries.len().saturating_sub(h));
+    let (sel, scroll) = (p.sel, p.scroll);
+    let (cur_p, cur_m) = (app.cur().provider.clone(), app.cur().model.clone());
+    let mut hits = Vec::new();
+    for (row, (i, e)) in entries.iter().enumerate().skip(scroll).take(h).enumerate() {
+        let r = Rect { y: list.y + row as u16, height: 1, ..list };
+        let w = r.width as usize;
+        let line = match e.kind {
+            EntryKind::Header => Line::from(vec![
+                Span::styled(format!(" {}", e.label), bold(PURPLE)),
+                Span::styled(format!("  {}", e.detail), fg(FAINT)),
+            ]),
+            EntryKind::Info => Line::from(Span::styled(trunc(&format!("    {}", e.label), w), italic(DIM))),
+            EntryKind::Action => {
+                let color = if e.provider.is_empty() { GREEN } else { YELLOW };
+                let pad = if e.provider.is_empty() { " " } else { "    " };
+                Line::from(Span::styled(trunc(&format!("{pad}{}", e.label), w), fg(color)))
+            }
+            EntryKind::Model => {
+                let current = e.provider == cur_p && e.model == cur_m;
+                Line::from(vec![
+                    Span::styled(if current { "  ● " } else { "    " }, fg(GREEN)),
+                    Span::styled(trunc(&e.label, w.saturating_sub(5)), fg(FG)),
+                ])
+            }
+        };
+        let selectable = matches!(e.kind, EntryKind::Model | EntryKind::Action);
+        let st = if selectable && i == sel {
+            Style::default().bg(SEL).add_modifier(Modifier::BOLD)
+        } else if selectable && hovered(app, r) {
+            Style::default().bg(HOVER)
+        } else {
+            Style::default()
+        };
+        f.render_widget(Paragraph::new(line).style(st), r);
+        if selectable {
+            hits.push((r, Hit::PickEntry(i)));
+        }
+    }
+    app.l_picker = list;
+    app.hits.extend(hits);
+}
+
+fn buttons(f: &mut Frame, app: &mut App, y: u16, area: Rect, items: &[(&str, ratatui::style::Color, Hit)]) {
+    let total: u16 = items.iter().map(|(l, _, _)| str_w(l) as u16 + 2).sum();
+    let mut x = area.x + area.width.saturating_sub(total) / 2;
+    for (label, color, hit) in items {
+        let w = str_w(label) as u16;
+        let r = Rect { x, y, width: w, height: 1 };
+        let st = if hovered(app, r) {
+            Style::default().fg(PANEL).bg(*color).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(*color).bg(PANEL).add_modifier(Modifier::BOLD)
+        };
+        f.render_widget(Paragraph::new(Span::styled(label.to_string(), st)), r);
+        app.hits.push((r, hit.clone()));
+        x += w + 2;
+    }
+}
+
+fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(p) = &app.cur().rt.approval else { return };
+    let preview = tools::preview(&p.call.name, &p.args);
+    let name = p.call.name.clone();
+    let what = match name.as_str() {
+        "bash" => "ejecutar un comando",
+        "edit_file" => "editar un archivo",
+        "write_file" => "escribir un archivo",
+        _ => "usar una herramienta",
+    };
+    let want_h = preview.len() as u16 + 7;
+    let rect = centered(area, (area.width * 8 / 10).clamp(50, 110), want_h.clamp(9, area.height * 8 / 10));
+    app.hits.push((area, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let block = modal_block("⚠ Aprobación requerida", ORANGE);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let w = inner.width.saturating_sub(2) as usize;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" El agente quiere {what}: "), fg(FG)),
+            Span::styled(name, bold(YELLOW)),
+        ]),
+        Line::default(),
+    ];
+    let room = inner.height.saturating_sub(4) as usize;
+    let shown = if preview.len() > room { room.saturating_sub(1) } else { preview.len() };
+    for (kind, text) in preview.iter().take(shown) {
+        let st = match kind {
+            PreviewKind::Add => fg(GREEN),
+            PreviewKind::Del => fg(RED),
+            PreviewKind::Dim => fg(DIM),
+            PreviewKind::Plain => bold(FG),
+        };
+        lines.push(Line::from(Span::styled(format!(" {}", trunc(&text.replace('\t', "    "), w)), st)));
+    }
+    if preview.len() > shown {
+        lines.push(Line::from(Span::styled(
+            format!(" … {} líneas más", preview.len() - shown),
+            italic(DIM),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    let y = inner.y + inner.height - 1;
+    buttons(
+        f,
+        app,
+        y,
+        inner,
+        &[
+            ("[ Permitir · y ]", GREEN, Hit::Approve(Approval::Allow)),
+            ("[ Permitir siempre · a ]", BLUE, Hit::Approve(Approval::AllowAlways)),
+            ("[ Denegar · n ]", RED, Hit::Approve(Approval::Deny)),
+        ],
+    );
+}
+
+fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, idx: usize) {
+    let title = app.sessions.get(idx).map(|s| s.display_title()).unwrap_or_default();
+    let rect = centered(area, 56, 7);
+    app.hits.push((area, Hit::CloseModal));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let block = modal_block("Borrar chat", RED);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let w = inner.width.saturating_sub(4) as usize;
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::default(),
+            Line::from(Span::styled(trunc(&format!("  ¿Borrar «{title}»?"), w + 2), fg(FG))),
+        ]),
+        inner,
+    );
+    buttons(
+        f,
+        app,
+        inner.y + inner.height - 1,
+        inner,
+        &[("[ Borrar · y ]", RED, Hit::ConfirmDelete(true)), ("[ Cancelar · n ]", DIM, Hit::ConfirmDelete(false))],
+    );
+}
+
+fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
+    let rows: &[(&str, &str)] = &[
+        ("", "Conversación"),
+        ("Enter", "Enviar mensaje"),
+        ("Shift+Enter · Alt+Enter · Ctrl+J", "Nueva línea"),
+        ("↑ / ↓", "Mover cursor · historial con la entrada vacía"),
+        ("!comando", "Ejecutar en la shell (también con sudo)"),
+        ("@archivo", "Etiquetar un archivo o carpeta (va su contenido)"),
+        ("/web <pregunta>", "Buscar en internet en ese mensaje"),
+        ("Esc · Ctrl+C", "Detener la respuesta o el comando"),
+        ("Ctrl+Y", "Copiar la última respuesta"),
+        ("PgUp / PgDn · rueda", "Desplazar el chat"),
+        ("", "Modos y modelos"),
+        ("Tab · Ctrl+T", "Cambiar entre Chat y Agente"),
+        ("Ctrl+P", "Elegir proveedor y modelo (y conectar otros)"),
+        ("Ctrl+O", "Auto-aprobar herramientas del agente (este chat)"),
+        ("", "Chats"),
+        ("Ctrl+N", "Nuevo chat"),
+        ("Alt+↑ / Alt+↓", "Chat anterior / siguiente"),
+        ("Ctrl+B", "Mostrar u ocultar el panel"),
+        ("Ctrl+Q", "Salir"),
+        ("", "Ratón"),
+        ("clic", "Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir"),
+        ("arrastrar borde", "Cambiar el ancho del panel lateral"),
+        ("Shift+arrastrar", "Seleccionar texto con la terminal"),
+        ("", "Comandos (escribe / para ver el menú)"),
+        ("/connect [proveedor]", "Añadir un proveedor o su API key"),
+        ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),
+        ("/new /model /chat /agent", "Nuevo chat, modelo, modo"),
+        ("/auto /clear /cd <dir> /quit", "Auto-aprobar, limpiar, carpeta, salir"),
+    ];
+    let rect = centered(area, 76, rows.len() as u16 + 4);
+    app.hits.push((area, Hit::CloseModal));
+    f.render_widget(Clear, rect);
+    let block = modal_block(concat!("Ayuda · synapsis v", env!("CARGO_PKG_VERSION")), BLUE).title_bottom(
+        Line::from(Span::styled(" cualquier tecla o clic para cerrar ", fg(DIM))).right_aligned(),
+    );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|(k, d)| {
+            if k.is_empty() {
+                Line::from(Span::styled(format!(" {d}"), bold(PURPLE)))
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("   {k:<32}"), fg(CYAN)),
+                    Span::styled(d.to_string(), fg(FG)),
+                ])
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ── /connect wizard ──────────────────────────────────────────────────────────
+
+fn mask(key: &str) -> String {
+    let n = key.chars().count();
+    if n <= 6 {
+        return "•".repeat(n);
+    }
+    let tail: String = key.chars().skip(n - 4).collect();
+    format!("{}{}", "•".repeat((n - 4).min(40)), tail)
+}
+
+fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
+    let Modal::Connect(c) = &app.modal else { return };
+    let step = c.step.clone();
+    let height = if step == Step::Choose { 24 } else { 16 };
+    let rect = centered(area, 76, height);
+    // Clicking outside only closes the dialog where nothing typed would be lost.
+    let outside = if matches!(step, Step::Choose | Step::Done(_)) { Hit::CloseModal } else { Hit::ModalBody };
+    app.hits.push((area, outside));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+
+    let fields = c.fields();
+    let bottom = match &step {
+        Step::Choose => " ↑↓ mover · Enter elegir · escribe para buscar · Esc cerrar ".to_string(),
+        Step::Field(fl) => {
+            let pos = fields.iter().position(|x| x == fl).unwrap_or(0) + 1;
+            format!(" paso {pos}/{} · Enter seguir · Esc atrás ", fields.len())
+        }
+        _ => String::new(),
+    };
+    let block = modal_block("Conectar proveedor", GREEN)
+        .title_bottom(Line::from(Span::styled(bottom, fg(DIM))).right_aligned());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height < 6 {
+        return;
+    }
+    let w = inner.width.saturating_sub(2) as usize;
+    let btn_y = inner.y + inner.height - 1;
+
+    match step {
+        Step::Choose => {
+            let Modal::Connect(c) = &mut app.modal else { return };
+            let list_idx = connect::filtered(&c.filter);
+            c.sel = c.sel.min(list_idx.len().saturating_sub(1));
+            let search = Line::from(vec![
+                Span::styled(" Buscar: ", fg(DIM)),
+                Span::styled(c.filter.clone(), bold(FG)),
+                Span::styled("▏", fg(GREEN)),
+            ]);
+            f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });
+            f.render_widget(
+                Paragraph::new(Span::styled("─".repeat(inner.width as usize), fg(BORDER))),
+                Rect { y: inner.y + 1, height: 1, ..inner },
+            );
+            let list = Rect { y: inner.y + 2, height: inner.height - 2, ..inner };
+            let h = list.height as usize;
+            if c.sel < c.scroll {
+                c.scroll = c.sel;
+            } else if c.sel >= c.scroll + h {
+                c.scroll = c.sel + 1 - h;
+            }
+            let (sel, scroll) = (c.sel, c.scroll);
+            let mut hits = Vec::new();
+            for (row, (pos, &pi)) in list_idx.iter().enumerate().skip(scroll).take(h).enumerate() {
+                let p = &PRESETS[pi];
+                let r = Rect { y: list.y + row as u16, height: 1, ..list };
+                let existing = (!p.id.is_empty()).then(|| app.cfg.provider(p.id)).flatten();
+                let (status, st) = match existing {
+                    Some(e) if e.needs_key() && e.is_ready() => ("✓ conectado", fg(GREEN)),
+                    Some(e) if e.needs_key() => ("sin clave", fg(FAINT)),
+                    Some(_) => ("✓ configurado", fg(GREEN)),
+                    None => ("", fg(FAINT)),
+                };
+                let line = Line::from(vec![
+                    Span::styled(format!("  {:<32}", p.label), fg(FG)),
+                    Span::styled(format!("{:<15}", p.group), fg(DIM)),
+                    Span::styled(status, st),
+                ]);
+                let style = if pos == sel {
+                    Style::default().bg(SEL).add_modifier(Modifier::BOLD)
+                } else if hovered(app, r) {
+                    Style::default().bg(HOVER)
+                } else {
+                    Style::default()
+                };
+                f.render_widget(Paragraph::new(line).style(style), r);
+                hits.push((r, Hit::ConnectPreset(pi)));
+            }
+            app.hits.extend(hits);
+        }
+        Step::Field(field) => {
+            let Modal::Connect(c) = &app.modal else { return };
+            let p = c.preset();
+            let mut lines = vec![
+                Line::from(Span::styled(format!(" {}", p.label), bold(PURPLE))),
+                Line::default(),
+            ];
+            let (prompt, hint) = match field {
+                Field::Name => (
+                    "Nombre para este proveedor:".to_string(),
+                    "Aparece en el selector de modelos, p. ej. «mi-servidor». Sin espacios.".to_string(),
+                ),
+                Field::Url => (
+                    "URL base de la API:".to_string(),
+                    match p.kind {
+                        crate::config::ProviderKind::Openai => "Suele terminar en /v1 (synapsis añade /chat/completions).",
+                        crate::config::ProviderKind::Anthropic => "Sin /v1 al final (synapsis añade /v1/messages).",
+                        crate::config::ProviderKind::Ollama => "La dirección de Ollama, p. ej. http://192.168.1.10:11434",
+                    }
+                    .to_string(),
+                ),
+                Field::Key => {
+                    let saved = app.cfg.provider(&c.name).is_some_and(|x| x.saved_key.is_some());
+                    let hint = if c.env_key_set() {
+                        format!("Ya tienes {} exportada: deja vacío para usarla.", p.env.unwrap_or_default())
+                    } else if saved {
+                        "Ya hay una clave guardada: deja vacío para mantenerla.".to_string()
+                    } else if p.key == KeyNeed::Optional {
+                        "Opcional: deja vacío si el servidor no pide clave.".to_string()
+                    } else {
+                        "Pégala con Ctrl+Shift+V (o el atajo de pegar de tu terminal).".to_string()
+                    };
+                    ("API key:".to_string(), hint)
+                }
+            };
+            lines.push(Line::from(Span::styled(format!(" {prompt}"), fg(FG))));
+            lines.push(Line::from(Span::styled(trunc(&format!(" {hint}"), w + 1), fg(DIM))));
+            f.render_widget(Paragraph::new(lines), inner);
+
+            // The text box.
+            let boxr = Rect { x: inner.x + 1, y: inner.y + 5, width: inner.width.saturating_sub(2), height: 3 };
+            let bb = Block::bordered().border_type(BorderType::Rounded).border_style(fg(GREEN));
+            let tr = bb.inner(boxr);
+            f.render_widget(bb, boxr);
+            let shown = if field == Field::Key { mask(&c.field) } else { c.field.clone() };
+            let tw = tr.width.saturating_sub(2) as usize;
+            // Show the end of long values.
+            let visible: String = {
+                let chars: Vec<char> = shown.chars().collect();
+                let skip = chars.len().saturating_sub(tw);
+                chars[skip..].iter().collect()
+            };
+            f.render_widget(Paragraph::new(Span::styled(format!(" {visible}"), bold(FG))), tr);
+            f.set_cursor_position(Position { x: tr.x + 1 + str_w(&visible) as u16, y: tr.y });
+
+            let mut below = Vec::new();
+            if let Some(e) = &c.error {
+                below.push(Line::from(Span::styled(trunc(&format!(" ✖ {e}"), w + 1), bold(RED))));
+            }
+            if field == Field::Key {
+                below.push(Line::from(Span::styled(
+                    trunc(&format!(" Se guarda en {} (solo tu usuario puede leerlo).", short_path(&Auth::path())), w + 1),
+                    fg(FAINT),
+                )));
+            }
+            f.render_widget(Paragraph::new(below), Rect { y: inner.y + 9, height: 3, ..inner });
+            let last = fields.last() == Some(&field);
+            let next = if last { "[ Probar y guardar ↵ ]" } else { "[ Siguiente ↵ ]" };
+            buttons(f, app, btn_y, inner, &[("[ ← Atrás ]", DIM, Hit::ConnectBack), (next, GREEN, Hit::ConnectNext)]);
+        }
+        Step::Testing => {
+            let Modal::Connect(c) = &app.modal else { return };
+            let spin = SPINNER[app.spinner % SPINNER.len()];
+            let lines = vec![
+                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::default(),
+                Line::from(Span::styled(format!(" {spin} Probando la conexión…"), fg(YELLOW))),
+                Line::from(Span::styled(trunc(&format!("   {}", c.url), w), fg(DIM))),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+            buttons(f, app, btn_y, inner, &[("[ Cancelar · Esc ]", DIM, Hit::ConnectBack)]);
+        }
+        Step::Failed(err) => {
+            let Modal::Connect(c) = &app.modal else { return };
+            let mut lines = vec![
+                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::default(),
+                Line::from(Span::styled(" ✖ No se pudo conectar:", bold(RED))),
+            ];
+            let g = vec![Span::raw("   ")];
+            lines.extend(markdown::wrap(vec![Span::styled(err, fg(RED))], w, &g, &g, true).into_iter().take(6));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                trunc(" Revisa la clave o la URL. Si el servicio no tiene lista de modelos,", w + 1),
+                fg(DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                trunc(" guárdalo igualmente y escribe proveedor/modelo en el selector.", w + 1),
+                fg(DIM),
+            )));
+            f.render_widget(Paragraph::new(lines), inner);
+            buttons(
+                f,
+                app,
+                btn_y,
+                inner,
+                &[
+                    ("[ Editar ↵ ]", BLUE, Hit::ConnectNext),
+                    ("[ Guardar igualmente · g ]", YELLOW, Hit::ConnectSaveAnyway),
+                    ("[ Cancelar ]", DIM, Hit::CloseModal),
+                ],
+            );
+        }
+        Step::Done(n) => {
+            let Modal::Connect(c) = &app.modal else { return };
+            let mut lines = vec![
+                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::default(),
+                Line::from(Span::styled(format!(" ✓ «{}» conectado y guardado", c.name), bold(GREEN))),
+                Line::from(Span::styled(
+                    if n > 0 {
+                        format!("   {n} modelos disponibles.")
+                    } else {
+                        format!("   La API no devolvió modelos: en el selector escribe {}/modelo.", c.name)
+                    },
+                    fg(FG),
+                )),
+            ];
+            if let Some(e) = &c.error {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(trunc(&format!(" ⚠ {e}"), w + 1), fg(YELLOW))));
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+            buttons(f, app, btn_y, inner, &[("[ Elegir modelo ↵ ]", GREEN, Hit::ConnectNext)]);
+        }
+    }
+}
+
+// ── sudo password ────────────────────────────────────────────────────────────
+
+fn draw_sudo(f: &mut Frame, app: &mut App, area: Rect) {
+    let Modal::Sudo(p) = &app.modal else { return };
+    let (command, field_len, error, checking) =
+        (p.command.clone(), p.field.chars().count(), p.error.clone(), p.checking);
+    let rect = centered(area, 70, 13);
+    app.hits.push((area, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let block = modal_block("Contraseña de sudo", ORANGE).title_bottom(
+        Line::from(Span::styled(" Enter ejecutar · Esc cancelar ", fg(DIM))).right_aligned(),
+    );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let w = inner.width.saturating_sub(2) as usize;
+    let first = command.lines().next().unwrap_or_default();
+    let lines = vec![
+        Line::from(Span::styled(" El comando necesita permisos de administrador:", fg(FG))),
+        Line::from(vec![Span::styled(" $ ", bold(ORANGE)), Span::styled(trunc(first, w.saturating_sub(3)), bold(FG))]),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+    let boxr = Rect { x: inner.x + 1, y: inner.y + 3, width: inner.width.saturating_sub(2), height: 3 };
+    let bb = Block::bordered().border_type(BorderType::Rounded).border_style(fg(ORANGE));
+    let tr = bb.inner(boxr);
+    f.render_widget(bb, boxr);
+    let dots = "•".repeat(field_len.min(tr.width.saturating_sub(3) as usize));
+    f.render_widget(Paragraph::new(Span::styled(format!(" {dots}"), bold(FG))), tr);
+    if !checking {
+        f.set_cursor_position(Position { x: tr.x + 1 + dots.chars().count() as u16, y: tr.y });
+    }
+    let status = if checking {
+        Line::from(Span::styled(
+            format!(" {} comprobando…", SPINNER[app.spinner % SPINNER.len()]),
+            fg(YELLOW),
+        ))
+    } else if let Some(e) = error {
+        Line::from(Span::styled(format!(" ✖ {e}"), bold(RED)))
+    } else {
+        Line::from(Span::styled(" Solo se guarda en memoria, 5 minutos. Nunca se envía al modelo.", fg(FAINT)))
+    };
+    f.render_widget(Paragraph::new(status), Rect { y: inner.y + 7, height: 1, ..inner });
+    buttons(
+        f,
+        app,
+        inner.y + inner.height - 1,
+        inner,
+        &[("[ Cancelar ]", DIM, Hit::CloseModal), ("[ Ejecutar ↵ ]", ORANGE, Hit::SudoSubmit)],
+    );
+}
+
+// ── "/" and "@" menus ────────────────────────────────────────────────────────
+
+/// A list popup above the input box. Returns its area and the new scroll.
+#[allow(clippy::too_many_arguments)]
+fn popup(
+    f: &mut Frame,
+    app: &mut App,
+    input: Rect,
+    bounds: Rect,
+    title: &str,
+    hint: &str,
+    color: ratatui::style::Color,
+    rows: Vec<Line<'static>>,
+    sel: usize,
+    scroll: usize,
+    hit: fn(usize) -> Hit,
+) -> Option<(Rect, usize)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let visible = rows.len().min(8);
+    let h = visible as u16 + 2;
+    if input.y < bounds.y + h {
+        return None;
+    }
+    let rect = Rect { x: input.x, y: input.y - h, width: input.width, height: h };
+    let sel = sel.min(rows.len() - 1);
+    let mut scroll = scroll;
+    if sel < scroll {
+        scroll = sel;
+    } else if sel >= scroll + visible {
+        scroll = sel + 1 - visible;
+    }
+    f.render_widget(Clear, rect);
+    let block = modal_block(title, color)
+        .title_bottom(Line::from(Span::styled(hint.to_string(), fg(DIM))).right_aligned());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let mut hits = Vec::new();
+    for (row, (i, line)) in rows.into_iter().enumerate().skip(scroll).take(visible).enumerate() {
+        let r = Rect { y: inner.y + row as u16, height: 1, ..inner };
+        let st = if i == sel {
+            Style::default().bg(SEL)
+        } else if hovered(app, r) {
+            Style::default().bg(HOVER)
+        } else {
+            Style::default()
+        };
+        f.render_widget(Paragraph::new(line).style(st), r);
+        hits.push((r, hit(i)));
+    }
+    app.hits.push((rect, Hit::ModalBody));
+    app.hits.extend(hits);
+    Some((rect, scroll))
+}
+
+fn draw_slash_menu(f: &mut Frame, app: &mut App, input: Rect, bounds: Rect) {
+    let items = app.slash_items();
+    if items.is_empty() {
+        return;
+    }
+    let name_w = items.iter().map(|i| str_w(&i.name) + str_w(i.args) + 2).max().unwrap_or(10).min(34);
+    let desc_w = (input.width as usize).saturating_sub(name_w + 7);
+    let rows: Vec<Line<'static>> = items
+        .iter()
+        .map(|it| {
+            let (icon, color) = if it.kind == SlashKind::Skill { ("⚡", PURPLE) } else { (" ", CYAN) };
+            let left = format!("/{} {}", it.name, it.args);
+            Line::from(vec![
+                Span::styled(format!(" {icon} "), fg(color)),
+                Span::styled(format!("/{}", it.name), bold(color)),
+                Span::styled(format!(" {}", it.args), fg(FAINT)),
+                Span::raw(" ".repeat(name_w.saturating_sub(str_w(&left)) + 1)),
+                Span::styled(trunc(&it.desc, desc_w), fg(DIM)),
+            ])
+        })
+        .collect();
+    let title = if items.iter().any(|i| i.kind == SlashKind::Skill) { "Comandos y skills" } else { "Comandos" };
+    let hint = " ↑↓ mover · Tab completar · Enter elegir · Esc cerrar ";
+    if let Some((r, scroll)) =
+        popup(f, app, input, bounds, title, hint, CYAN, rows, app.slash_sel, app.slash_scroll, Hit::SlashItem)
+    {
+        app.l_slash = r;
+        app.slash_scroll = scroll;
+    }
+}
+
+fn draw_mention_menu(f: &mut Frame, app: &mut App, input: Rect, bounds: Rect) {
+    let items = app.mention_items();
+    if items.is_empty() {
+        return;
+    }
+    let w = (input.width as usize).saturating_sub(8);
+    let rows: Vec<Line<'static>> = items
+        .iter()
+        .map(|p| {
+            let dir = p.ends_with('/');
+            let (icon, color) = if dir { ("▸", BLUE) } else { ("·", FAINT) };
+            let (parent, name) = match p.trim_end_matches('/').rsplit_once('/') {
+                Some((a, b)) => (format!("{a}/"), format!("{b}{}", if dir { "/" } else { "" })),
+                None => (String::new(), p.clone()),
+            };
+            Line::from(vec![
+                Span::styled(format!(" {icon} "), fg(color)),
+                Span::styled(trunc(&parent, w / 2), fg(DIM)),
+                Span::styled(trunc(&name, w.saturating_sub(str_w(&parent).min(w / 2))), bold(if dir { BLUE } else { FG })),
+            ])
+        })
+        .collect();
+    let hint = " ↑↓ mover · Tab/Enter etiquetar · Esc cerrar ";
+    if let Some((r, scroll)) = popup(
+        f,
+        app,
+        input,
+        bounds,
+        "Etiquetar archivo",
+        hint,
+        GREEN,
+        rows,
+        app.mention_sel,
+        app.mention_scroll,
+        Hit::MentionItem,
+    ) {
+        app.l_mention = r;
+        app.mention_scroll = scroll;
+    }
+}

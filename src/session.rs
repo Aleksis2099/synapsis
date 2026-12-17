@@ -1,0 +1,188 @@
+//! Chat sessions and their persistence (~/.local/share/synapsis/sessions/*.json).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::agent::Approval;
+use crate::config::{Mode, data_dir};
+use crate::llm::{Message, Role, ToolCall, Usage};
+use crate::markdown::Rendered;
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub created_at: DateTime<Local>,
+    pub updated_at: DateTime<Local>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(skip)]
+    pub rt: Runtime,
+}
+
+pub struct PendingApproval {
+    pub call: ToolCall,
+    pub args: Value,
+    pub reply: oneshot::Sender<Approval>,
+    /// When the dialog appeared: keys typed right before/after are ignored so a
+    /// keystroke meant for the input box can't approve a command by accident.
+    pub shown_at: std::time::Instant,
+}
+
+#[derive(Default)]
+pub struct Streaming {
+    pub text: String,
+    pub reasoning: String,
+    pub tool_progress: Option<(String, usize)>,
+    pub running: Option<ToolCall>,
+    /// Set while a `!command` runs; `text` then holds its raw output so far.
+    pub shell: Option<String>,
+}
+
+/// State that only lives while the app runs.
+pub struct Runtime {
+    pub task: Option<JoinHandle<()>>,
+    pub run: u64,
+    pub stream: Option<Streaming>,
+    pub approval: Option<PendingApproval>,
+    pub allow: Arc<Mutex<HashSet<String>>>,
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub follow: bool,
+    pub expanded: HashSet<usize>,
+    pub cache: HashMap<usize, (u16, bool, Rendered)>,
+    pub unread: bool,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            task: None,
+            run: 0,
+            stream: None,
+            approval: None,
+            allow: Arc::new(Mutex::new(HashSet::new())),
+            scroll: 0,
+            max_scroll: 0,
+            follow: true,
+            expanded: HashSet::new(),
+            cache: HashMap::new(),
+            unread: false,
+        }
+    }
+}
+
+impl Session {
+    pub fn new(provider: &str, model: &str, mode: Mode) -> Self {
+        let now = Local::now();
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            title: String::new(),
+            created_at: now,
+            updated_at: now,
+            provider: provider.into(),
+            model: model.into(),
+            mode,
+            messages: Vec::new(),
+            usage: Usage::default(),
+            rt: Runtime::default(),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rt.task.is_some()
+    }
+
+    pub fn display_title(&self) -> String {
+        if self.title.is_empty() { "Nuevo chat".into() } else { self.title.clone() }
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.rt.allow.lock().unwrap().contains("*")
+    }
+
+    pub fn set_auto_approve(&self, on: bool) {
+        let mut set = self.rt.allow.lock().unwrap();
+        if on {
+            set.insert("*".into());
+        } else {
+            set.remove("*");
+        }
+    }
+
+    pub fn push(&mut self, m: Message) {
+        if self.title.is_empty() && matches!(m.role, Role::User | Role::Shell) {
+            let text = match &m.command {
+                Some(c) => format!("$ {c}"),
+                None => m.content.clone(),
+            };
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            let mut t: String = first.chars().take(48).collect();
+            if first.chars().count() > 48 {
+                t.push('…');
+            }
+            self.title = t;
+        }
+        self.messages.push(m);
+        self.updated_at = Local::now();
+    }
+
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.content.as_str())
+    }
+
+    fn dir() -> PathBuf {
+        data_dir().join("sessions")
+    }
+
+    pub fn save(&self) {
+        if self.messages.is_empty() || cfg!(test) {
+            return;
+        }
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string(self) {
+            let tmp = dir.join(format!("{}.json.tmp", self.id));
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(tmp, dir.join(format!("{}.json", self.id)));
+            }
+        }
+    }
+
+    pub fn delete_file(&self) {
+        let _ = std::fs::remove_file(Self::dir().join(format!("{}.json", self.id)));
+    }
+
+    pub fn load_all() -> Vec<Session> {
+        let mut out: Vec<Session> = std::fs::read_dir(Self::dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|t| serde_json::from_str::<Session>(&t).ok())
+            .collect();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out
+    }
+}

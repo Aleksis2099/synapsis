@@ -1,0 +1,376 @@
+//! Lightweight markdown → styled, pre-wrapped terminal lines.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::Hit;
+use crate::theme::*;
+
+/// A clickable region on one rendered line.
+#[derive(Clone)]
+pub struct LineHit {
+    pub line: usize,
+    pub x0: u16,
+    pub x1: u16,
+    pub hit: Hit,
+}
+
+#[derive(Default, Clone)]
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    pub hits: Vec<LineHit>,
+}
+
+impl Rendered {
+    pub fn push(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+    pub fn extend(&mut self, lines: Vec<Line<'static>>) {
+        self.lines.extend(lines);
+    }
+    /// Register a hit on the last line, for a span starting at display column `x`.
+    pub fn hit_last(&mut self, x: usize, w: usize, hit: Hit) {
+        if let Some(line) = self.lines.len().checked_sub(1) {
+            self.hits.push(LineHit { line, x0: x as u16, x1: (x + w) as u16, hit });
+        }
+    }
+}
+
+pub fn str_w(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
+}
+
+pub fn spans_w(sp: &[Span]) -> usize {
+    sp.iter().map(|s| str_w(&s.content)).sum()
+}
+
+/// Greedy wrap of styled spans. `first` prefixes the first line, `cont` the rest.
+/// With `words = false` text is split anywhere (used for code).
+pub fn wrap(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    first: &[Span<'static>],
+    cont: &[Span<'static>],
+    words: bool,
+) -> Vec<Line<'static>> {
+    let cont_w = spans_w(cont);
+    let width = width.max(spans_w(first) + 2).max(cont_w + 2);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = first.to_vec();
+    let mut plen = cur.len();
+    let mut cur_w = spans_w(first);
+    let mut start_w = cur_w;
+    let mut continuation = false;
+
+    let mut tokens: Vec<(String, Style)> = Vec::new();
+    for sp in spans {
+        if !words {
+            tokens.push((sp.content.into_owned(), sp.style));
+            continue;
+        }
+        let mut buf = String::new();
+        let mut buf_space = false;
+        for c in sp.content.chars() {
+            let sp_c = c.is_whitespace();
+            if !buf.is_empty() && sp_c != buf_space {
+                tokens.push((std::mem::take(&mut buf), sp.style));
+            }
+            buf_space = sp_c;
+            buf.push(c);
+        }
+        if !buf.is_empty() {
+            tokens.push((buf, sp.style));
+        }
+    }
+
+    macro_rules! push {
+        ($t:expr, $st:expr) => {{
+            let t: String = $t;
+            cur_w += str_w(&t);
+            let mergeable = cur.len() > plen;
+            match cur.last_mut() {
+                Some(last) if mergeable && last.style == $st => last.content.to_mut().push_str(&t),
+                _ => cur.push(Span::styled(t, $st)),
+            }
+        }};
+    }
+    macro_rules! flush {
+        () => {{
+            out.push(Line::from(std::mem::take(&mut cur)));
+            cur = cont.to_vec();
+            plen = cur.len();
+            cur_w = cont_w;
+            start_w = cur_w;
+            continuation = true;
+        }};
+    }
+
+    for (tok, style) in tokens {
+        let tw = str_w(&tok);
+        let is_space = words && tok.chars().all(char::is_whitespace);
+        if is_space {
+            if continuation && cur_w == start_w {
+                continue;
+            }
+            if cur_w + tw <= width {
+                push!(tok, style);
+            } else {
+                flush!();
+            }
+            continue;
+        }
+        if cur_w + tw <= width {
+            push!(tok, style);
+            continue;
+        }
+        if words && tw <= width - cont_w && cur_w > start_w {
+            flush!();
+            push!(tok, style);
+            continue;
+        }
+        for ch in tok.chars() {
+            let chw = ch.width().unwrap_or(0);
+            if cur_w + chw > width && cur_w > start_w {
+                flush!();
+            }
+            push!(ch.to_string(), style);
+        }
+    }
+    out.push(Line::from(cur));
+    out
+}
+
+/// Inline markdown: **bold**, *italic*, `code`, ~~strike~~, [links](url).
+pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let (mut b, mut it, mut st) = (false, false, false);
+    let style = |b: bool, it: bool, st: bool| {
+        let mut s = base;
+        if b {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        if it {
+            s = s.add_modifier(Modifier::ITALIC);
+        }
+        if st {
+            s = s.add_modifier(Modifier::CROSSED_OUT);
+        }
+        s
+    };
+    let mut i = 0;
+    macro_rules! flush {
+        () => {
+            if !buf.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut buf), style(b, it, st)));
+            }
+        };
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '`'
+            && let Some(end) = chars[i + 1..].iter().position(|&x| x == '`')
+        {
+            flush!();
+            let code: String = chars[i + 1..i + 1 + end].iter().collect();
+            out.push(Span::styled(code, Style::default().fg(ORANGE).bg(CODE_BG)));
+            i += end + 2;
+            continue;
+        }
+        if c == '*' && next == Some('*') {
+            flush!();
+            b = !b;
+            i += 2;
+            continue;
+        }
+        if c == '~' && next == Some('~') {
+            flush!();
+            st = !st;
+            i += 2;
+            continue;
+        }
+        if c == '*' && (it || next.is_some_and(|n| !n.is_whitespace())) {
+            flush!();
+            it = !it;
+            i += 1;
+            continue;
+        }
+        if c == '['
+            && let Some(close) = chars[i..].iter().position(|&x| x == ']')
+            && chars.get(i + close + 1) == Some(&'(')
+            && let Some(pclose) = chars[i + close + 1..].iter().position(|&x| x == ')')
+        {
+            flush!();
+            let label: String = chars[i + 1..i + close].iter().collect();
+            out.push(Span::styled(
+                label,
+                style(b, it, st).fg(CYAN).add_modifier(Modifier::UNDERLINED),
+            ));
+            i += close + 1 + pclose + 1;
+            continue;
+        }
+        buf.push(c);
+        i += 1;
+    }
+    flush!();
+    out
+}
+
+fn heading_level(t: &str) -> Option<(usize, &str)> {
+    let n = t.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&n) && t[n..].starts_with(' ') { Some((n, t[n..].trim())) } else { None }
+}
+
+fn list_item(t: &str) -> Option<(String, &str)> {
+    for p in ["- [ ] ", "* [ ] "] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return Some(("☐ ".into(), rest));
+        }
+    }
+    for p in ["- [x] ", "- [X] ", "* [x] "] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return Some(("☑ ".into(), rest));
+        }
+    }
+    for p in ["- ", "* ", "+ "] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return Some(("• ".into(), rest));
+        }
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &t[digits..];
+        if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some((format!("{}. ", &t[..digits]), r));
+        }
+    }
+    None
+}
+
+/// Render markdown `text` into `out`, every line prefixed by `gutter`.
+pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, out: &mut Rendered) {
+    let gw = spans_w(gutter);
+    let mut in_code = false;
+    let mut code = String::new();
+    let mut header_hit: Option<usize> = None;
+    let code_style = Style::default().fg(FG).bg(CODE_BG);
+
+    let open_code = |out: &mut Rendered, lang: &str| -> usize {
+        let mut l = gutter.to_vec();
+        let label = if lang.is_empty() { "código".to_string() } else { lang.to_string() };
+        l.push(Span::styled(format!("╭─ {label} "), fg(FAINT)));
+        let x = gw + str_w(&label) + 4;
+        l.push(Span::styled("⧉ copiar", fg(DIM)));
+        out.push(Line::from(l));
+        x
+    };
+
+    for raw in text.split('\n') {
+        let line = raw.replace('\t', "    ");
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if !in_code {
+                in_code = true;
+                code.clear();
+                let x = open_code(out, trimmed.trim_start_matches('`').trim());
+                header_hit = Some(x);
+                out.hits.push(LineHit {
+                    line: out.lines.len() - 1,
+                    x0: x as u16,
+                    x1: (x + 8) as u16,
+                    hit: Hit::Copy(String::new()),
+                });
+            } else {
+                in_code = false;
+                if let (Some(_), Some(h)) = (header_hit.take(), out.hits.last_mut()) {
+                    h.hit = Hit::Copy(code.trim_end_matches('\n').to_string());
+                }
+                let mut l = gutter.to_vec();
+                l.push(Span::styled("╰─", fg(FAINT)));
+                out.push(Line::from(l));
+            }
+            continue;
+        }
+        if in_code {
+            code.push_str(raw);
+            code.push('\n');
+            let mut first = gutter.to_vec();
+            first.push(Span::styled("│ ", fg(FAINT)));
+            let content = if line.is_empty() { " ".to_string() } else { line.clone() };
+            out.extend(wrap(vec![Span::styled(content, code_style)], width, &first, &first, false));
+            continue;
+        }
+        if trimmed.is_empty() {
+            out.push(Line::from(gutter.to_vec()));
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if let Some((level, title)) = heading_level(trimmed) {
+            let color = match level {
+                1 => PURPLE,
+                2 => BLUE,
+                _ => CYAN,
+            };
+            let st = base.fg(color).add_modifier(Modifier::BOLD);
+            let mut spans = Vec::new();
+            if level <= 2 {
+                spans.push(Span::styled(if level == 1 { "█ " } else { "▍ " }, st));
+            }
+            spans.extend(inline(title, st));
+            out.extend(wrap(spans, width, gutter, gutter, true));
+            continue;
+        }
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            let mut l = gutter.to_vec();
+            l.push(Span::styled("─".repeat(width.saturating_sub(gw).min(60)), fg(FAINT)));
+            out.push(Line::from(l));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            let mut pre = gutter.to_vec();
+            pre.push(Span::styled("┃ ", fg(FAINT)));
+            out.extend(wrap(inline(rest.trim_start(), italic(DIM)), width, &pre, &pre, true));
+            continue;
+        }
+        if let Some((bullet, rest)) = list_item(trimmed) {
+            let pad = " ".repeat(indent.min(12));
+            let mut first = gutter.to_vec();
+            first.push(Span::raw(pad.clone()));
+            first.push(Span::styled(bullet.clone(), fg(BLUE)));
+            let mut cont = gutter.to_vec();
+            cont.push(Span::raw(format!("{pad}{}", " ".repeat(str_w(&bullet)))));
+            out.extend(wrap(inline(rest, base), width, &first, &cont, true));
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            // Tables: keep them verbatim, they rely on monospace alignment.
+            let mut first = gutter.to_vec();
+            first.push(Span::raw(" ".repeat(indent.min(12))));
+            out.extend(wrap(vec![Span::styled(trimmed.to_string(), base)], width, &first, gutter, false));
+            continue;
+        }
+        let mut first = gutter.to_vec();
+        if indent > 0 {
+            first.push(Span::raw(" ".repeat(indent.min(12))));
+        }
+        out.extend(wrap(inline(trimmed, base), width, &first, gutter, true));
+    }
+    if in_code && let Some(h) = out.hits.last_mut() {
+        h.hit = Hit::Copy(code.trim_end_matches('\n').to_string());
+    }
+}
+
+/// Plain text (no markdown), wrapped with a gutter.
+pub fn plain(text: &str, width: usize, gutter: &[Span<'static>], style: Style, out: &mut Rendered) {
+    for raw in text.split('\n') {
+        let line = raw.replace('\t', "    ");
+        out.extend(wrap(vec![Span::styled(line, style)], width, gutter, gutter, true));
+    }
+}

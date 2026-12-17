@@ -1,0 +1,301 @@
+mod agent;
+mod app;
+mod clipboard;
+mod config;
+mod connect;
+mod input;
+mod llm;
+mod markdown;
+mod mentions;
+mod session;
+mod shell;
+mod skills;
+mod theme;
+mod tools;
+mod ui;
+mod web;
+
+use std::io::stdout;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+
+use crate::app::{App, StartOptions};
+use crate::config::{Config, Mode};
+
+const HELP: &str = "synapsis (syn) — chat y agentes de IA en la terminal
+
+Uso: syn [opciones]
+
+  -a, --agent              Empezar en modo agente
+  -m, --model PROV/MODELO  Modelo inicial, p. ej. ollama/qwen3:8b o anthropic/claude-opus-5-5
+  -C, --dir CARPETA        Carpeta de trabajo del agente
+  -c, --config ARCHIVO     Archivo de configuración alternativo
+      --config-path        Mostrar la ruta de la configuración y salir
+  -V, --version            Mostrar la versión
+  -h, --help               Mostrar esta ayuda
+";
+
+struct Args {
+    opts: StartOptions,
+    dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Option<Args>> {
+    let mut args = Args { opts: StartOptions { mode: None, model: None }, dir: None, config: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("synapsis {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "--config-path" => {
+                println!("{}", config::config_path().display());
+                return Ok(None);
+            }
+            "-a" | "--agent" => args.opts.mode = Some(Mode::Agent),
+            "-m" | "--model" => {
+                let v = it.next().context("falta el valor de --model")?;
+                let (p, m) = v.split_once('/').context("--model debe ser PROVEEDOR/MODELO")?;
+                args.opts.model = Some((p.to_string(), m.to_string()));
+            }
+            "-C" | "--dir" => args.dir = Some(it.next().context("falta la carpeta")?.into()),
+            "-c" | "--config" => args.config = Some(it.next().context("falta el archivo")?.into()),
+            other => bail!("opción desconocida: {other}\n\n{HELP}"),
+        }
+    }
+    Ok(Some(args))
+}
+
+fn restore_terminal(kb: bool) {
+    let mut out = stdout();
+    if kb {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    config::migrate_from_aitui();
+    let Some(args) = parse_args()? else { return Ok(()) };
+    if let Some(dir) = &args.dir {
+        std::env::set_current_dir(dir).with_context(|| format!("no se pudo entrar en {}", dir.display()))?;
+    }
+    let cfg = Config::load(args.config)?;
+    let cwd = std::env::current_dir()?;
+
+    let mut terminal = ratatui::init();
+    let kb = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    if kb {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal(kb);
+        default_hook(info);
+    }));
+
+    let app = App::new(cfg, cwd, args.opts);
+    let res = app::run(&mut terminal, app).await;
+    restore_terminal(kb);
+    res
+}
+
+#[cfg(test)]
+mod live_tests {
+    //! Run with: cargo test -- --ignored --nocapture
+    use crate::config::{Config, Mode};
+    use crate::llm::{ChatRequest, Client, Message, StreamEvent};
+
+    fn client(name: &str) -> Client {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        Client::new(cfg.provider(name).unwrap().clone())
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ollama_chat_and_tool_call() {
+        let model = std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into());
+        let c = client("ollama");
+        let models = c.list_models().await.unwrap();
+        println!("models: {models:?}");
+
+        let on = |e: StreamEvent| if let StreamEvent::Text(t) = e { print!("{t}") };
+        let req = ChatRequest {
+            model: model.clone(),
+            system: None,
+            messages: vec![Message::user("Di hola en 3 palabras.")],
+            tools: vec![],
+        };
+        let done = c.stream(&req, &on).await.unwrap();
+        println!("\n-- chat: {:?} usage={:?}", done.message.content, done.usage);
+        assert!(!done.message.content.is_empty());
+
+        let req = ChatRequest {
+            model,
+            system: crate::agent::system_prompt(Mode::Agent, &toml::from_str(crate::config::DEFAULT_CONFIG).unwrap(), std::path::Path::new(".")),
+            messages: vec![Message::user("List the files in the current directory using the list_dir tool.")],
+            tools: crate::tools::specs(),
+        };
+        let done = c.stream(&req, &on).await.unwrap();
+        println!("\n-- agent: calls={:?} stop={:?}", done.message.tool_calls, done.stop_reason);
+        assert!(!done.message.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn agent_loop_creates_file() {
+        use crate::agent::{AppEvent, RunCtx, RunEvent};
+        use std::sync::{Arc, Mutex};
+        let model = std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into());
+        let dir = std::env::temp_dir().join(format!("synapsis-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let allow = Arc::new(Mutex::new(std::collections::HashSet::from(["*".to_string()])));
+        let ctx = RunCtx {
+            session: "t".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
+            system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
+            messages: vec![Message::user("Create a file named hello.txt containing exactly the text: hola mundo. Then confirm with bash `cat hello.txt`.")],
+            cwd: dir.clone(), max_steps: 8, allow, web: None, tx,
+        };
+        tokio::spawn(crate::agent::run(ctx));
+        while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
+            match ev {
+                RunEvent::AssistantDone { message, .. } => println!("[assistant] {:?} calls={:?}", message.content, message.tool_calls),
+                RunEvent::ToolResult(m) => println!("[tool {:?}] err={} {:?}", m.tool_name, m.is_error, m.content),
+                RunEvent::Notice(t, e) => println!("[notice err={e}] {t}"),
+                RunEvent::Finished => break,
+                _ => {}
+            }
+        }
+        let got = std::fs::read_to_string(dir.join("hello.txt")).unwrap_or_default();
+        println!("file: {got:?}");
+        assert!(got.contains("hola mundo"));
+    }
+
+    #[tokio::test]
+    async fn render_snapshot() {
+        use crate::app::{App, StartOptions};
+        use crate::llm::{Role, ToolCall};
+        use ratatui::{Terminal, backend::TestBackend};
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let mut app = App::new(cfg, "/tmp".into(), StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "gemma4:e4b".into())) });
+        app.current = 0;
+        let s = app.cur_mut();
+        s.push(Message::user("Arregla el bug en **main.rs** por favor"));
+        let mut a = Message::new(Role::Assistant, "Voy a revisar el archivo.");
+        a.model = Some("gemma4:e4b".into());
+        a.reasoning = "El usuario quiere...\nprimero leo".into();
+        a.tool_calls = vec![ToolCall { id: "1".into(), name: "read_file".into(), arguments: r#"{"path":"src/main.rs"}"#.into() }];
+        s.push(a.clone());
+        s.push(Message::tool_result(&a.tool_calls[0], "     1\tfn main() {\n     2\t    println!(\"hi\");\n     3\t}\n     4\t\n     5\t// fin", false));
+        let mut b = Message::new(Role::Assistant, "## Listo\n\nEl problema era un `unwrap()`:\n\n```rust\nfn main() {\n    println!(\"hola\");\n}\n```\n\n- Punto uno con texto largo que debería envolverse correctamente en varias líneas sin romper palabras\n- Punto *dos*\n\n> nota final");
+        b.model = Some("gemma4:e4b".into());
+        s.push(b);
+        s.push(Message::notice("Detenido por el usuario", false));
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            println!("{line}");
+        }
+        app.modal = crate::app::Modal::Help;
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn openai_compatible_via_ollama_v1() {
+        use crate::config::{ProviderConfig, ProviderKind};
+        let mut p: ProviderConfig = toml::from_str("name='o'\nkind='openai'\nbase_url='http://localhost:11434/v1'").unwrap();
+        p.kind = ProviderKind::Openai;
+        let c = Client::new(p);
+        println!("models: {:?}", c.list_models().await.unwrap());
+        let on = |_e: StreamEvent| {};
+        let req = ChatRequest {
+            model: std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into()),
+            system: None,
+            messages: vec![Message::user("Read the file Cargo.toml using the read_file tool.")],
+            tools: crate::tools::specs(),
+        };
+        let done = c.stream(&req, &on).await.unwrap();
+        println!("calls={:?} stop={:?} usage={:?}", done.message.tool_calls, done.stop_reason, done.usage);
+        assert_eq!(done.message.tool_calls.first().map(|c| c.name.as_str()), Some("read_file"));
+        let args: serde_json::Value = serde_json::from_str(&done.message.tool_calls[0].arguments).unwrap();
+        assert!(args["path"].as_str().unwrap().contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn auth_store_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("synapsis-auth-{}", std::process::id()));
+        // Only this test reads XDG_DATA_HOME's effect on the auth file.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
+        crate::config::Auth::set("prueba", Some("sk-123")).unwrap();
+        let path = crate::config::Auth::path();
+        assert!(path.starts_with(&dir));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "[[providers]]\nname = \"prueba\"\nkind = \"openai\"\nbase_url = \"http://x/v1\"\n").unwrap();
+        let cfg = Config::load(Some(cfg_path)).unwrap();
+        let p = cfg.provider("prueba").unwrap();
+        assert_eq!(p.resolved_key().as_deref(), Some("sk-123"));
+        assert!(p.needs_key() && p.is_ready());
+        crate::config::Auth::set("prueba", None).unwrap();
+        assert!(crate::config::Auth::load().is_empty());
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn web_question_in_chat_mode() {
+        use crate::agent::{AppEvent, RunCtx, RunEvent};
+        let model = std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut msg = Message::user("¿Cuál es la versión estable más reciente de Rust según rust-lang.org? Responde en una frase con la fuente.");
+        msg.web = true;
+        let ctx = RunCtx {
+            session: "w".into(), run: 1, client: client("ollama"), model, mode: Mode::Chat,
+            system: None, messages: vec![msg], cwd: "/tmp".into(), max_steps: 8,
+            allow: Default::default(), web: Some(Default::default()), tx,
+        };
+        tokio::spawn(crate::agent::run(ctx));
+        let mut answer = String::new();
+        let mut used = vec![];
+        while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
+            match ev {
+                RunEvent::AssistantDone { message, .. } => {
+                    for c in &message.tool_calls { println!("[tool] {} {}", c.name, c.arguments); used.push(c.name.clone()); }
+                    if !message.content.is_empty() { answer = message.content.clone(); }
+                }
+                RunEvent::ToolResult(m) => println!("[result err={}] {} bytes", m.is_error, m.content.len()),
+                RunEvent::Notice(t, _) => println!("[notice] {t}"),
+                RunEvent::Finished => break,
+                _ => {}
+            }
+        }
+        println!("ANSWER: {answer}");
+        assert!(used.iter().any(|n| n.starts_with("web_")));
+        assert!(!answer.is_empty());
+    }
+}

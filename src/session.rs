@@ -10,16 +10,21 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::agent::Approval;
+use crate::agent::{AgentMode, Approval, Perms};
 use crate::config::{Mode, data_dir};
 use crate::llm::{Message, Role, ToolCall, Usage};
 use crate::markdown::Rendered;
+
+pub const MAX_TITLE: usize = 100;
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     #[serde(default)]
     pub title: String,
+    /// The user chose the title, so it is never replaced by an automatic one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renamed: bool,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     #[serde(default)]
@@ -61,7 +66,7 @@ pub struct Runtime {
     pub run: u64,
     pub stream: Option<Streaming>,
     pub approval: Option<PendingApproval>,
-    pub allow: Arc<Mutex<HashSet<String>>>,
+    pub perms: Arc<Mutex<Perms>>,
     pub scroll: usize,
     pub max_scroll: usize,
     pub follow: bool,
@@ -77,7 +82,7 @@ impl Default for Runtime {
             run: 0,
             stream: None,
             approval: None,
-            allow: Arc::new(Mutex::new(HashSet::new())),
+            perms: Default::default(),
             scroll: 0,
             max_scroll: 0,
             follow: true,
@@ -94,6 +99,7 @@ impl Session {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             title: String::new(),
+            renamed: false,
             created_at: now,
             updated_at: now,
             provider: provider.into(),
@@ -113,33 +119,48 @@ impl Session {
         if self.title.is_empty() { "Nuevo chat".into() } else { self.title.clone() }
     }
 
-    pub fn auto_approve(&self) -> bool {
-        self.rt.allow.lock().unwrap().contains("*")
+    /// Nothing in it worth keeping: "new chat" can reuse it.
+    pub fn is_blank(&self) -> bool {
+        self.messages.is_empty() && !self.renamed && !self.busy()
     }
 
-    pub fn set_auto_approve(&self, on: bool) {
-        let mut set = self.rt.allow.lock().unwrap();
-        if on {
-            set.insert("*".into());
-        } else {
-            set.remove("*");
+    pub fn agent_mode(&self) -> AgentMode {
+        self.rt.perms.lock().unwrap().mode
+    }
+
+    pub fn set_agent_mode(&self, mode: AgentMode) {
+        self.rt.perms.lock().unwrap().mode = mode;
+    }
+
+    /// Set the title. An empty name goes back to the automatic one.
+    pub fn rename(&mut self, name: &str) {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.renamed = !name.is_empty();
+        self.title = if self.renamed { name.chars().take(MAX_TITLE).collect() } else { self.auto_title() };
+    }
+
+    /// Start of the first message.
+    fn auto_title(&self) -> String {
+        let Some(m) = self.messages.iter().find(|m| matches!(m.role, Role::User | Role::Shell)) else {
+            return String::new();
+        };
+        let text = match &m.command {
+            Some(c) => format!("$ {c}"),
+            None => m.content.clone(),
+        };
+        let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let mut t: String = first.chars().take(48).collect();
+        if first.chars().count() > 48 {
+            t.push('…');
         }
+        t
     }
 
     pub fn push(&mut self, m: Message) {
-        if self.title.is_empty() && matches!(m.role, Role::User | Role::Shell) {
-            let text = match &m.command {
-                Some(c) => format!("$ {c}"),
-                None => m.content.clone(),
-            };
-            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            let mut t: String = first.chars().take(48).collect();
-            if first.chars().count() > 48 {
-                t.push('…');
-            }
-            self.title = t;
-        }
         self.messages.push(m);
+        if self.title.is_empty() {
+            self.title = self.auto_title();
+        }
         self.updated_at = Local::now();
     }
 
@@ -156,7 +177,7 @@ impl Session {
     }
 
     pub fn save(&self) {
-        if self.messages.is_empty() || cfg!(test) {
+        if (self.messages.is_empty() && !self.renamed) || cfg!(test) {
             return;
         }
         let dir = Self::dir();

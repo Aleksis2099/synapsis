@@ -6,7 +6,7 @@
 
 Una TUI escrita en Rust que se usa con teclado *y* ratón. Habla con Ollama, LM Studio, llama.cpp,
 OpenAI, Anthropic, OpenRouter, Gemini, Groq y cualquier API compatible con OpenAI. Puede funcionar
-como agente que lee, edita y ejecuta en tu proyecto (siempre pidiendo permiso).
+como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que elijas.
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
@@ -15,10 +15,10 @@ como agente que lee, edita y ejecuta en tu proyecto (siempre pidiendo permiso).
 </div>
 
 ```
- ☰  ◆ synapsis v0.3.1 │  Chat   Agente  │  ollama › gemma4:e4b ▾            auto-aprobar: no   ? ayuda
+ ☰  ◆ synapsis v0.4.0 │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
  ＋  Nuevo chat        │ ┃ Tú  ⧉ copiar
  CHATS (3)            │ ┃ Arregla el bug en main.rs por favor
- ◇ Arregla el bug … ✕ │
+ ◇ Arregla el bu… ✎ ✕ │
    20:09 · agente     │ ┃ ◆ gemma4:e4b  ⧉ copiar
  ○ Resumen del art…   │ ┃ ▸ Pensamiento · 2 líneas (clic para ver)
    19:52 · chat       │ ┃ Voy a revisar el archivo.
@@ -29,7 +29,7 @@ como agente que lee, edita y ejecuta en tu proyecto (siempre pidiendo permiso).
                       │ ┃ ╭─ rust ⧉ copiar
                       │ ┃ │ fn main() { println!("hola"); }
                       │ ┃ ╰─
-                      │╭─ Agente ─────────────────── Enter enviar · ⇧Enter nueva línea · ! shell ─╮
+                      │╭─ Agente · Preguntar ─────── Enter enviar · ⇧Enter nueva línea · ! shell ─╮
                       ││ Pide algo al agente…                                                     │
                       │╰─────────────────────────────────────────────────────────────── ➤ Enviar ─╯
 ```
@@ -38,6 +38,7 @@ como agente que lee, edita y ejecuta en tu proyecto (siempre pidiendo permiso).
 
 - **Dos modos**: *Chat* para conversar y *Agente* para trabajar en una carpeta con herramientas
   (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`).
+- **Cuatro permisos para el agente**, con `Tab`: *Preguntar*, *Aceptar ediciones*, *Plan* (solo lectura) y *Auto*.
 - **Local o en la nube**: Ollama (API nativa), cualquier servidor compatible con OpenAI y Anthropic.
   `/connect` añade proveedores de forma interactiva.
 - **Ratón**: clic en chats, modelos, modos y botones. Arrastra para **seleccionar y copiar** texto.
@@ -106,7 +107,8 @@ syn --help
 
 1. Si tienes Ollama funcionando, sus modelos aparecen solos en `Ctrl+P`.
 2. Para un servicio en la nube escribe `/connect`, elige el proveedor y pega tu API key.
-3. Escribe y pulsa Enter. `Tab` cambia entre Chat y Agente. `F1` muestra todos los atajos.
+3. Escribe y pulsa Enter. `Shift+Tab` cambia entre Chat y Agente, y `Tab` cambia los
+   permisos del agente. `F1` muestra todos los atajos.
 
 ## Proveedores
 
@@ -145,12 +147,14 @@ la lista.
 | Tecla | Acción |
 |---|---|
 | Enter / Shift+Enter (o Alt+Enter, Ctrl+J) | Enviar / nueva línea |
-| Tab · Ctrl+T | Cambiar entre Chat y Agente |
+| Shift+Tab · Ctrl+T | Cambiar entre Chat y Agente |
+| Tab | Permisos del agente: Preguntar → Aceptar ediciones → Plan → Auto |
 | Ctrl+P | Elegir modelo |
 | Ctrl+N | Nuevo chat |
+| F2 | Cambiar el nombre del chat |
 | Alt+↑ / Alt+↓ | Chat anterior / siguiente |
 | Esc · Ctrl+C | Detener la respuesta |
-| Ctrl+O | Auto-aprobar herramientas del agente en este chat |
+| Ctrl+O | Activar o quitar el modo Auto del agente |
 | Ctrl+Y | Copiar la última respuesta |
 | Ctrl+V | Pegar una imagen (o texto) del portapapeles |
 | Ctrl+B | Mostrar u ocultar el panel lateral |
@@ -159,12 +163,14 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/model`,
-`/connect`, `/chat`, `/agent`, `/auto`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Ratón y copiar
 
 - Haz **clic** en chats, en el modelo, en los modos, en `⧉ copiar` y en `▸` para desplegar el
   razonamiento o la salida de las herramientas. Arrastra el borde del panel lateral para cambiar su ancho.
+- **Doble clic** en un chat del panel (o clic en `✎`) para cambiarle el nombre. También con `F2` o
+  `/rename nombre`. Si lo dejas vacío, vuelve al nombre automático.
 - **Arrastra sobre el texto** (mensajes o entrada): al soltar queda copiado al portapapeles y a la
   selección primaria (clic central). Si pasas del borde, el chat se desplaza.
 - **Shift+arrastrar** usa la selección propia de la terminal.
@@ -225,9 +231,25 @@ start_command = "systemctl --user start searxng"
 
 ## Modo agente
 
-Las herramientas de lectura se ejecutan sin preguntar. `edit_file`, `write_file` y `bash` muestran
-una vista previa (diff o comando) para **Permitir**, **Permitir siempre** (en ese chat) o
-**Denegar**. Si la carpeta tiene un `AGENTS.md` o `CLAUDE.md`, se añade a las instrucciones.
+Las herramientas de lectura se ejecutan sin preguntar. Para lo demás, `Tab` (o un clic en el modo)
+elige cuánto puede hacer el agente en ese chat:
+
+| Modo | Editar archivos | Ejecutar comandos |
+|---|---|---|
+| **Preguntar** (por defecto) | Pide permiso | Pide permiso |
+| **Aceptar ediciones** | Sin preguntar dentro de la carpeta de trabajo; fuera de ella o en `.git`, pide permiso | Pide permiso |
+| **Plan** | Bloqueado | Bloqueado |
+| **Auto** | Sin preguntar | Sin preguntar |
+
+- Al pedir permiso muestra una vista previa (diff o comando) para **Permitir**, **Permitir siempre**
+  (esa herramienta, en ese chat) o **Denegar**.
+- En **Plan** el agente investiga y te propone los pasos. Cuando te convenza, pulsa `Tab` para salir
+  de Plan y pídele que lo haga.
+- El cambio se aplica al momento, aunque el agente esté trabajando. En ese caso `Tab` se salta
+  *Auto*, para no activarlo de paso; usa `Ctrl+O` si lo quieres.
+- El modo no se guarda: al reabrir synapsis todos los chats empiezan en *Preguntar*.
+
+Si la carpeta tiene un `AGENTS.md` o `CLAUDE.md`, se añade a las instrucciones.
 
 ## Skills
 

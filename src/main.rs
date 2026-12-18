@@ -170,12 +170,12 @@ mod live_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let allow = Arc::new(Mutex::new(std::collections::HashSet::from(["*".to_string()])));
+        let perms = Arc::new(Mutex::new(crate::agent::Perms { mode: crate::agent::AgentMode::Auto, ..Default::default() }));
         let ctx = RunCtx {
             session: "t".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
             system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
             messages: vec![Message::user("Create a file named hello.txt containing exactly the text: hola mundo. Then confirm with bash `cat hello.txt`.")],
-            cwd: dir.clone(), max_steps: 8, allow, web: None, tx,
+            cwd: dir.clone(), max_steps: 8, perms, web: None, tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
@@ -190,6 +190,43 @@ mod live_tests {
         let got = std::fs::read_to_string(dir.join("hello.txt")).unwrap_or_default();
         println!("file: {got:?}");
         assert!(got.contains("hola mundo"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn plan_mode_changes_nothing() {
+        use crate::agent::{AgentMode, AppEvent, Perms, RunCtx, RunEvent};
+        use std::sync::{Arc, Mutex};
+        let model = std::env::var("TEST_MODEL").unwrap_or("gemma4:e4b".into());
+        let dir = std::env::temp_dir().join(format!("synapsis-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("suma.py"), "def suma(a, b):\n    return a - b\n").unwrap();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut msg = Message::user("Corrige el error de suma.py");
+        msg.plan = Some(true);
+        let ctx = RunCtx {
+            session: "p".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
+            system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
+            messages: vec![msg], cwd: dir.clone(), max_steps: 8,
+            perms: Arc::new(Mutex::new(Perms { mode: AgentMode::Plan, ..Default::default() })), web: None, tx,
+        };
+        tokio::spawn(crate::agent::run(ctx));
+        let mut answer = String::new();
+        while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
+            match ev {
+                RunEvent::AssistantDone { message, .. } => {
+                    println!("[assistant] {} calls={:?}", message.content, message.tool_calls);
+                    answer = message.content;
+                }
+                RunEvent::NeedApproval { .. } => panic!("plan mode must not ask"),
+                RunEvent::Finished => break,
+                _ => {}
+            }
+        }
+        assert!(!answer.trim().is_empty());
+        assert!(std::fs::read_to_string(dir.join("suma.py")).unwrap().contains("a - b"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -307,7 +344,7 @@ mod live_tests {
         let ctx = RunCtx {
             session: "w".into(), run: 1, client: client("ollama"), model, mode: Mode::Chat,
             system: None, messages: vec![msg], cwd: "/tmp".into(), max_steps: 8,
-            allow: Default::default(), web: Some(Default::default()), tx,
+            perms: Default::default(), web: Some(Default::default()), tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         let mut answer = String::new();

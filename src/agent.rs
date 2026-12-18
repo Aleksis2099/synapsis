@@ -11,6 +11,83 @@ use crate::config::{Config, Mode};
 use crate::llm::{ChatRequest, Client, Message, StreamEvent, ToolCall, Usage};
 use crate::tools;
 
+/// What the agent may do without asking (`Tab` cycles through them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentMode {
+    /// Ask before every edit and command.
+    #[default]
+    Ask,
+    /// Edits inside the working directory run without asking; commands still ask.
+    Edits,
+    /// Read-only: explore and propose a plan.
+    Plan,
+    /// Nothing asks.
+    Auto,
+}
+
+impl AgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentMode::Ask => "Preguntar",
+            AgentMode::Edits => "Aceptar ediciones",
+            AgentMode::Plan => "Plan",
+            AgentMode::Auto => "Auto",
+        }
+    }
+    pub fn describe(self) -> &'static str {
+        match self {
+            AgentMode::Ask => "pide permiso para editar y ejecutar",
+            AgentMode::Edits => "edita en esta carpeta sin preguntar; los comandos sí preguntan",
+            AgentMode::Plan => "solo lee y propone un plan, no cambia nada",
+            AgentMode::Auto => "edita y ejecuta comandos sin preguntar",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            AgentMode::Ask => AgentMode::Edits,
+            AgentMode::Edits => AgentMode::Plan,
+            AgentMode::Plan => AgentMode::Auto,
+            AgentMode::Auto => AgentMode::Ask,
+        }
+    }
+}
+
+/// Permissions of one chat, shared with its running agent so changes apply at once.
+#[derive(Default)]
+pub struct Perms {
+    pub mode: AgentMode,
+    /// Tools the user chose to always allow in this chat.
+    pub tools: HashSet<String>,
+}
+
+enum Verdict {
+    Run,
+    Ask,
+    Refuse,
+}
+
+impl Perms {
+    fn check(&self, tool: &str, args: &Value, cwd: &std::path::Path) -> Verdict {
+        if !tools::needs_approval(tool) {
+            return Verdict::Run;
+        }
+        match self.mode {
+            AgentMode::Plan => Verdict::Refuse,
+            AgentMode::Auto => Verdict::Run,
+            _ if self.tools.contains(tool) => Verdict::Run,
+            AgentMode::Edits if tools::edits_project_file(tool, args, cwd) => Verdict::Run,
+            _ => Verdict::Ask,
+        }
+    }
+}
+
+/// Sent with the user's message rather than in the system prompt, so switching
+/// modes never rewrites what the model already saw.
+pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not call edit_file, write_file or bash; \
+they will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \
+change, what changes, how to verify) and stop. The user will turn plan mode off when they want it done.]";
+pub const PLAN_OFF: &str = "[Plan mode is off: you can edit files and run commands again.]";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Approval {
     Allow,
@@ -49,8 +126,7 @@ pub struct RunCtx {
     pub messages: Vec<Message>,
     pub cwd: PathBuf,
     pub max_steps: usize,
-    /// Tool names the user allowed for the rest of the session ("*" = all).
-    pub allow: Arc<Mutex<HashSet<String>>>,
+    pub perms: Arc<Mutex<Perms>>,
     /// Some when web tools are offered (a `/web` message, or used earlier in the chat).
     pub web: Option<crate::config::WebConfig>,
     pub tx: UnboundedSender<AppEvent>,
@@ -59,10 +135,6 @@ pub struct RunCtx {
 impl RunCtx {
     fn send(&self, ev: RunEvent) {
         let _ = self.tx.send(AppEvent::Run { session: self.session.clone(), run: self.run, ev });
-    }
-    fn allowed(&self, tool: &str) -> bool {
-        let set = self.allow.lock().unwrap();
-        set.contains("*") || set.contains(tool)
     }
 }
 
@@ -84,7 +156,7 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                  - Paths are relative to the working directory unless absolute.\n\
                  - Use bash to build, test, run git and similar. Commands have no stdin: avoid interactive \
                  programs and servers that never exit.\n\
-                 - Writing files and running commands needs the user's approval; if a call is denied, \
+                 - Writing files and running commands may need the user's approval; if a call is denied, \
                  adapt or ask the user what they want.\n\
                  - Verify your work (build, tests) when it is reasonable to do so.\n\
                  - When done, give a short summary of what you changed.\n\
@@ -206,13 +278,19 @@ async fn run_tool(
     if !specs.iter().any(|t| t.name == call.name) {
         return Err(format!("Unknown tool `{}`", call.name));
     }
-    if tools::needs_approval(&call.name) && !ctx.allowed(&call.name) {
+    let verdict = ctx.perms.lock().unwrap().check(&call.name, &args, &ctx.cwd);
+    if matches!(verdict, Verdict::Refuse) {
+        return Err("Plan mode is on (read-only): this call was not run. Finish exploring with the read \
+                    tools and present your plan; the user will turn plan mode off to carry it out."
+            .into());
+    }
+    if matches!(verdict, Verdict::Ask) {
         let (reply, wait) = oneshot::channel();
         ctx.send(RunEvent::NeedApproval { call: call.clone(), args: args.clone(), reply });
         match wait.await {
             Ok(Approval::Allow) => {}
             Ok(Approval::AllowAlways) => {
-                ctx.allow.lock().unwrap().insert(call.name.clone());
+                ctx.perms.lock().unwrap().tools.insert(call.name.clone());
             }
             Ok(Approval::Deny) | Err(_) => {
                 return Err("The user denied this tool call. Do not retry it as-is; ask the user or try another approach.".into());
@@ -226,4 +304,83 @@ async fn run_tool(
         return crate::web::execute(&call.name, &args, cfg).await;
     }
     tools::execute(&call.name, args, ctx.cwd.clone()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn permission_modes() {
+        let base = std::env::temp_dir().join(format!("synapsis-perms-{}", std::process::id()));
+        let (cwd, out) = (base.join("proj"), base.join("fuera"));
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, cwd.join("enlace")).unwrap();
+        std::os::unix::fs::symlink(out.join("no-existe"), cwd.join("roto")).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let ctx = RunCtx {
+            session: "t".into(),
+            run: 1,
+            client: Client::new(cfg.providers[0].clone()),
+            model: "m".into(),
+            mode: Mode::Agent,
+            system: None,
+            messages: vec![],
+            cwd: cwd.clone(),
+            max_steps: 1,
+            perms: Default::default(),
+            web: None,
+            tx,
+        };
+        // (ran, asked): every question is answered with "deny".
+        let mut call = async |mode: AgentMode, name: &str, args: Value| {
+            ctx.perms.lock().unwrap().mode = mode;
+            let c = ToolCall { id: "1".into(), name: name.into(), arguments: args.to_string() };
+            let specs = tools::specs();
+            let run = run_tool(&ctx, &specs, &c, false);
+            tokio::pin!(run);
+            let mut asked = false;
+            loop {
+                tokio::select! {
+                    r = &mut run => return (r.is_ok(), asked),
+                    Some(AppEvent::Run { ev: RunEvent::NeedApproval { reply, .. }, .. }) = rx.recv() => {
+                        asked = true;
+                        let _ = reply.send(Approval::Deny);
+                    }
+                }
+            }
+        };
+        let write = |p: &str| json!({"path": p, "content": "x"});
+        let sh = || json!({"command": "true"});
+        use AgentMode::*;
+
+        assert_eq!(call(Ask, "write_file", write("a.txt")).await, (false, true));
+        assert_eq!(call(Ask, "list_dir", json!({})).await, (true, false));
+
+        assert_eq!(call(Edits, "write_file", write("sub/nuevo/a.txt")).await, (true, false));
+        assert_eq!(call(Edits, "write_file", write(&cwd.join("b.txt").to_string_lossy())).await, (true, false));
+        assert_eq!(call(Edits, "bash", sh()).await, (false, true));
+        let outside = out.join("c.txt").to_string_lossy().to_string();
+        for p in [outside.as_str(), "../fuera/c.txt", "nuevo/../../fuera/c.txt", "enlace/c.txt", "roto", ".git/config", "~/c.txt"] {
+            assert_eq!(call(Edits, "write_file", write(p)).await, (false, true), "{p} must ask");
+        }
+
+        assert_eq!(call(Plan, "read_file", json!({"path": "b.txt"})).await, (true, false));
+        assert_eq!(call(Plan, "write_file", write("plan.txt")).await, (false, false));
+        assert_eq!(call(Plan, "bash", sh()).await, (false, false));
+        assert!(!cwd.join("plan.txt").exists());
+
+        assert_eq!(call(Auto, "bash", sh()).await, (true, false));
+
+        // "Always allow" holds in Ask but never beats Plan.
+        ctx.perms.lock().unwrap().tools.insert("bash".into());
+        assert_eq!(call(Ask, "bash", sh()).await, (true, false));
+        assert_eq!(call(Plan, "bash", sh()).await, (false, false));
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

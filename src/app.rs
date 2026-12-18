@@ -14,14 +14,14 @@ use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{self, AppEvent, Approval, RunCtx, RunEvent};
+use crate::agent::{self, AgentMode, AppEvent, Approval, RunCtx, RunEvent};
 use crate::clipboard;
 use crate::images;
 use crate::config::{Config, Mode, State};
 use crate::connect::{self, Connect};
 use crate::input::Input;
 use crate::llm::{Client, Message, Role};
-use crate::session::{PendingApproval, Session, Streaming};
+use crate::session::{MAX_TITLE, PendingApproval, Session, Streaming};
 use crate::shell;
 use crate::mentions;
 use crate::skills::{self, Skill};
@@ -31,6 +31,9 @@ pub enum Hit {
     NewSession,
     SelectSession(usize),
     DeleteSession(usize),
+    RenameSession(usize),
+    RenameSubmit,
+    RenameField,
     ToggleSidebar,
     SetMode(Mode),
     OpenPicker,
@@ -41,7 +44,7 @@ pub enum Hit {
     Stop,
     Copy(String),
     ToggleExpand(usize),
-    ToggleAuto,
+    CycleAgentMode,
     Help,
     Divider,
     Scrollbar,
@@ -81,7 +84,9 @@ const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
     ("connect", "[proveedor]", "Añadir un proveedor o su API key", SlashKind::Command),
     ("chat", "", "Cambiar a modo chat", SlashKind::Command),
     ("agent", "", "Cambiar a modo agente", SlashKind::Command),
-    ("auto", "", "Auto-aprobar herramientas del agente (este chat)", SlashKind::Command),
+    ("plan", "", "Agente en modo plan: solo lee y propone", SlashKind::Command),
+    ("auto", "", "Agente en modo auto: no pide permiso (este chat)", SlashKind::Command),
+    ("rename", "[nombre]", "Cambiar el nombre de este chat", SlashKind::Command),
     ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", SlashKind::CommandArg),
     ("skills", "", "Ver las skills instaladas", SlashKind::Command),
@@ -127,6 +132,13 @@ pub enum Modal {
     ConfirmDelete(usize),
     Connect(Connect),
     Sudo(SudoPrompt),
+    Rename(Rename),
+}
+
+/// Dialog to change the name of a chat.
+pub struct Rename {
+    pub session: String,
+    pub field: Input,
 }
 
 /// Password dialog for a `!sudo …` command.
@@ -197,6 +209,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// A click on a message that waits for mouse-up (it may become a selection).
     pending_click: Option<Hit>,
+    /// Last click on a chat of the sidebar, to detect a double click.
+    last_chat_click: Option<(String, Instant)>,
     /// Images pasted into the input, numbered by position: `[Imagen #1]` is the first.
     pub pending_images: Vec<String>,
     pub sidebar_visible: bool,
@@ -231,6 +245,7 @@ pub struct App {
     pub l_input_text: Rect,
     pub l_sidebar: Rect,
     pub l_picker: Rect,
+    pub l_rename: Rect,
 }
 
 pub struct StartOptions {
@@ -289,6 +304,7 @@ impl App {
             drag: None,
             selection: None,
             pending_click: None,
+            last_chat_click: None,
             pending_images: Vec::new(),
             sidebar_scroll: 0,
             sidebar_page: 0,
@@ -316,6 +332,7 @@ impl App {
             l_input_text: Rect::default(),
             l_sidebar: Rect::default(),
             l_picker: Rect::default(),
+            l_rename: Rect::default(),
         };
         for s in &app.sessions {
             if let Some(m) = s.messages.iter().rev().find(|m| m.role == Role::User) {
@@ -537,11 +554,11 @@ impl App {
     // ── sessions ────────────────────────────────────────────────────────────
 
     pub fn new_session(&mut self) {
-        if self.cur().messages.is_empty() && !self.cur().busy() {
+        if self.cur().is_blank() {
             return;
         }
         let (p, m, mode) = (self.cur().provider.clone(), self.cur().model.clone(), self.cur().mode);
-        if let Some(i) = self.sessions.iter().position(|s| s.messages.is_empty() && !s.busy()) {
+        if let Some(i) = self.sessions.iter().position(|s| s.is_blank()) {
             let s = self.sessions.remove(i);
             self.sessions.insert(0, s);
             self.sessions[0].provider = p;
@@ -604,28 +621,100 @@ impl App {
         self.set_status(format!("Chat «{}» borrado", s.display_title()), false);
     }
 
+    fn open_rename(&mut self, idx: usize) {
+        let Some(s) = self.sessions.get(idx) else { return };
+        let mut field = Input::new();
+        field.set_text(&s.title);
+        self.modal = Modal::Rename(Rename { session: s.id.clone(), field });
+    }
+
+    fn rename(&mut self, id: &str, name: &str) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
+        s.rename(name);
+        if s.messages.is_empty() && !s.renamed {
+            s.delete_file();
+        }
+        s.save();
+        let msg = if s.renamed {
+            format!("Chat renombrado: «{}»", s.title)
+        } else {
+            format!("Nombre automático: «{}»", s.display_title())
+        };
+        self.set_status(msg, false);
+    }
+
+    fn rename_submit(&mut self) {
+        if let Modal::Rename(r) = std::mem::replace(&mut self.modal, Modal::None) {
+            self.rename(&r.session, &r.field.text());
+        }
+    }
+
+    fn rename_key(&mut self, k: KeyEvent) {
+        let word = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Modal::Rename(r) = &mut self.modal else { return };
+        let f = &mut r.field;
+        match k.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Enter => self.rename_submit(),
+            KeyCode::Char('u') if ctrl => f.clear(),
+            KeyCode::Char('a') if ctrl => f.home(),
+            KeyCode::Char('e') if ctrl => f.end(),
+            KeyCode::Char('w' | 'h') if ctrl => f.delete_word_back(),
+            KeyCode::Backspace if word => f.delete_word_back(),
+            KeyCode::Backspace => f.backspace(),
+            KeyCode::Delete => f.delete(),
+            KeyCode::Left if word => f.word_left(),
+            KeyCode::Right if word => f.word_right(),
+            KeyCode::Left => f.left(),
+            KeyCode::Right => f.right(),
+            KeyCode::Home => f.home(),
+            KeyCode::End => f.end(),
+            KeyCode::Char(c) if !ctrl && f.lines[0].chars().count() < MAX_TITLE => f.insert_char(c),
+            _ => {}
+        }
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         let s = self.cur_mut();
         s.mode = mode;
         s.save();
         let msg = match mode {
-            Mode::Chat => "Modo chat: el modelo solo conversa",
-            Mode::Agent => "Modo agente: el modelo puede leer, editar y ejecutar en el directorio actual",
+            Mode::Chat => "Modo chat: el modelo solo conversa".to_string(),
+            Mode::Agent => {
+                let m = self.cur().agent_mode();
+                format!("Modo agente · {}: {}", m.label(), m.describe())
+            }
         };
         self.set_status(msg, false);
     }
 
+    fn set_agent_mode(&mut self, mode: AgentMode) {
+        self.cur().set_agent_mode(mode);
+        self.set_status(format!("Agente · {}: {}", mode.label(), mode.describe()), mode == AgentMode::Auto);
+    }
+
+    /// `Tab`. While the agent works `Auto` is skipped: passing through it on the
+    /// way to another mode could let a command run unasked.
+    fn cycle_agent_mode(&mut self) {
+        if self.cur().mode != Mode::Agent {
+            self.set_status("Tab cambia el modo del agente · Shift+Tab pasa de Chat a Agente", false);
+            return;
+        }
+        let mut next = self.cur().agent_mode().next();
+        if next == AgentMode::Auto && self.cur().busy() {
+            next = next.next();
+        }
+        self.set_agent_mode(next);
+    }
+
     fn toggle_auto(&mut self) {
-        let on = !self.cur().auto_approve();
-        self.cur().set_auto_approve(on);
-        self.set_status(
-            if on {
-                "Auto-aprobación activada: el agente no pedirá permiso en este chat"
-            } else {
-                "Auto-aprobación desactivada"
-            },
-            on,
-        );
+        if self.cur().mode != Mode::Agent {
+            self.set_status("Ctrl+O es del modo agente · Shift+Tab pasa de Chat a Agente", false);
+            return;
+        }
+        let auto = self.cur().agent_mode() == AgentMode::Auto;
+        self.set_agent_mode(if auto { AgentMode::Ask } else { AgentMode::Auto });
     }
 
     // ── running ─────────────────────────────────────────────────────────────
@@ -742,6 +831,13 @@ impl App {
             msg.files_body = Some(body);
         }
         msg.files = tags;
+        if self.cur().mode == Mode::Agent {
+            let was = self.cur().messages.iter().rev().find_map(|m| m.plan);
+            msg.plan = match self.cur().agent_mode() {
+                AgentMode::Plan => Some(true),
+                _ => (was == Some(true)).then_some(false),
+            };
+        }
         if !warnings.is_empty() {
             self.set_status(warnings.join(" · "), true);
         }
@@ -769,7 +865,19 @@ impl App {
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
             "/chat" => self.set_mode(Mode::Chat),
             "/agent" | "/agente" => self.set_mode(Mode::Agent),
-            "/auto" => self.toggle_auto(),
+            "/plan" | "/auto" => {
+                let mode = if cmd == "/plan" { AgentMode::Plan } else { AgentMode::Auto };
+                let was_agent = self.cur().mode == Mode::Agent;
+                self.set_mode(Mode::Agent);
+                // Repeating the command turns it off.
+                let off = was_agent && self.cur().agent_mode() == mode;
+                self.set_agent_mode(if off { AgentMode::Ask } else { mode });
+            }
+            "/rename" | "/renombrar" if arg.trim().is_empty() => self.open_rename(self.current),
+            "/rename" | "/renombrar" => {
+                let id = self.cur().id.clone();
+                self.rename(&id, arg);
+            }
             "/help" | "/ayuda" => self.modal = Modal::Help,
             "/quit" | "/exit" | "/salir" => self.quit = true,
             "/clear" => {
@@ -782,7 +890,11 @@ impl App {
                     s.rt.cache.clear();
                     s.rt.expanded.clear();
                     s.usage = Default::default();
+                    if !s.renamed {
+                        s.title.clear();
+                    }
                     s.delete_file();
+                    s.save();
                 }
             }
             "/cd" => self.change_dir(arg),
@@ -1072,7 +1184,7 @@ impl App {
             messages: s.messages.clone(),
             cwd: self.cwd.clone(),
             max_steps: self.cfg.max_agent_steps,
-            allow: s.rt.allow.clone(),
+            perms: s.rt.perms.clone(),
             web: {
                 // Offered for a `/web` message; kept once used so later turns stay valid.
                 let last_web = s.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| m.web);
@@ -1269,6 +1381,11 @@ impl App {
                     p.filter.push_str(text.trim());
                     self.picker_reset_sel();
                 }
+                Modal::Rename(r) => {
+                    let room = MAX_TITLE.saturating_sub(r.field.lines[0].chars().count());
+                    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    r.field.insert_str(&line.chars().take(room).collect::<String>());
+                }
                 _ => self.paste(&text),
             },
             _ => {}
@@ -1380,6 +1497,10 @@ impl App {
                 self.sudo_key(k);
                 return;
             }
+            Modal::Rename(_) => {
+                self.rename_key(k);
+                return;
+            }
             Modal::Help => {
                 self.modal = Modal::None;
                 return;
@@ -1476,8 +1597,9 @@ impl App {
                 }
             }
             KeyCode::BackTab => self.set_mode(self.cur().mode.toggle()),
-            KeyCode::Tab => self.set_mode(self.cur().mode.toggle()),
+            KeyCode::Tab => self.cycle_agent_mode(),
             KeyCode::F(1) => self.modal = Modal::Help,
+            KeyCode::F(2) => self.open_rename(self.current),
             KeyCode::Enter if shift || alt => self.input.newline(),
             KeyCode::Char('j') if ctrl => self.input.newline(),
             KeyCode::Enter => self.send(),
@@ -1746,7 +1868,28 @@ impl App {
     fn click(&mut self, hit: Hit, x: u16, y: u16) {
         match hit {
             Hit::NewSession => self.new_session(),
-            Hit::SelectSession(i) => self.select(i),
+            Hit::SelectSession(i) => {
+                self.select(i);
+                let id = self.cur().id.clone();
+                let double = self
+                    .last_chat_click
+                    .take()
+                    .is_some_and(|(last, t)| last == id && t.elapsed() < Duration::from_millis(400));
+                if double {
+                    self.open_rename(i);
+                } else {
+                    self.last_chat_click = Some((id, Instant::now()));
+                }
+            }
+            Hit::RenameSession(i) => self.open_rename(i),
+            Hit::RenameSubmit => self.rename_submit(),
+            Hit::RenameField => {
+                let r = self.l_rename;
+                if let Modal::Rename(m) = &mut self.modal {
+                    let row = y.saturating_sub(r.y) as usize + m.field.scroll;
+                    m.field.set_cursor_visual(r.width as usize, row, x.saturating_sub(r.x) as usize);
+                }
+            }
             Hit::DeleteSession(i) => self.modal = Modal::ConfirmDelete(i),
             Hit::ToggleSidebar => self.toggle_sidebar(),
             Hit::SetMode(m) => self.set_mode(m),
@@ -1772,7 +1915,7 @@ impl App {
                 }
                 rt.cache.remove(&i);
             }
-            Hit::ToggleAuto => self.toggle_auto(),
+            Hit::CycleAgentMode => self.cycle_agent_mode(),
             Hit::Help => self.modal = Modal::Help,
             Hit::Divider => self.drag = Some(Drag::Divider),
             Hit::Scrollbar => {
@@ -1966,6 +2109,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_modes_and_rename() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        app.sessions = vec![Session::new("ollama", "m", Mode::Chat), Session::new("ollama", "m", Mode::Chat)];
+        app.sessions[1].push(Message::user("otro chat"));
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        // In chat mode Tab changes nothing; Shift+Tab goes to the agent and back.
+        key(&mut app, KeyCode::Tab);
+        assert_eq!((app.cur().mode, app.cur().agent_mode()), (Mode::Chat, AgentMode::Ask));
+        key(&mut app, KeyCode::BackTab);
+        assert_eq!(app.cur().mode, Mode::Agent);
+        for want in [AgentMode::Edits, AgentMode::Plan, AgentMode::Auto, AgentMode::Ask, AgentMode::Edits, AgentMode::Plan] {
+            key(&mut app, KeyCode::Tab);
+            assert_eq!((app.cur().mode, app.cur().agent_mode()), (Mode::Agent, want));
+            assert!(draw(&mut term, &mut app).contains(&format!("Agente · {}", want.label())));
+        }
+        // While the agent works, Tab goes from Plan to Ask without touching Auto.
+        app.cur_mut().rt.task = Some(tokio::spawn(std::future::pending()));
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.cur().agent_mode(), AgentMode::Ask);
+        app.cur_mut().rt.task.take().unwrap().abort();
+        // Modes belong to their chat, and commands work from chat mode too.
+        assert_eq!(app.sessions[1].agent_mode(), AgentMode::Ask);
+        key(&mut app, KeyCode::BackTab);
+        app.slash_command("/plan");
+        assert_eq!((app.cur().mode, app.cur().agent_mode()), (Mode::Agent, AgentMode::Plan));
+        app.slash_command("/plan");
+        assert_eq!(app.cur().agent_mode(), AgentMode::Ask);
+
+        // Messages tell the model when plan mode starts and ends, once.
+        let sent = |app: &mut App, mode: AgentMode| {
+            app.cur().set_agent_mode(mode);
+            app.input.set_text("haz algo");
+            app.send();
+            app.stop(app.current);
+            app.cur().messages.iter().rev().find(|m| m.role == Role::User).unwrap().plan
+        };
+        assert_eq!(sent(&mut app, AgentMode::Ask), None);
+        assert_eq!(sent(&mut app, AgentMode::Plan), Some(true));
+        assert_eq!(sent(&mut app, AgentMode::Ask), Some(false));
+        assert_eq!(sent(&mut app, AgentMode::Ask), None);
+        let wire = crate::llm::prepare_history(&app.cur().messages);
+        assert!(wire.iter().any(|m| m.content.starts_with(agent::PLAN_ON) && m.content.ends_with("haz algo")));
+
+        // F2: edit the name, Enter saves, Esc cancels. Approval-like keys are just text.
+        assert_eq!(app.cur().title, "haz algo");
+        key(&mut app, KeyCode::F(2));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        typ(&mut app, "  Mi proyecto ñ ");
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Renombrar chat") && screen.contains("Mi proyecto ñ"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!((app.cur().title.as_str(), app.cur().renamed), ("Mi proyecto ñ", true));
+        assert!(app.input.is_empty());
+        key(&mut app, KeyCode::F(2));
+        typ(&mut app, "zzz");
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.cur().title, "Mi proyecto ñ");
+        // Pasted text stays on one line and within the limit.
+        key(&mut app, KeyCode::F(2));
+        app.on_event(Event::Paste(format!("\n{}", "x y\n".repeat(100))));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.cur().title.chars().count() <= MAX_TITLE && !app.cur().title.contains('\n'));
+        // An empty name goes back to the automatic one; /rename takes it inline.
+        app.cur_mut().rename("");
+        assert_eq!((app.cur().title.as_str(), app.cur().renamed), ("haz algo", false));
+        app.slash_command("/rename Con comando");
+        assert_eq!(app.cur().title, "Con comando");
+
+        // ✎ in the sidebar, and a double click on another chat.
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::RenameSession(0)));
+        assert!(matches!(app.modal, Modal::Rename(_)));
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::RenameSubmit));
+        assert!(matches!(app.modal, Modal::None));
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::SelectSession(1)));
+        assert!(app.current == 1 && matches!(app.modal, Modal::None));
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::SelectSession(1)));
+        assert!(matches!(&app.modal, Modal::Rename(r) if r.session == app.sessions[1].id));
+        key(&mut app, KeyCode::Esc);
+
+        // A named empty chat is kept: "new chat" does not reuse it.
+        app.new_session();
+        app.cur_mut().rename("Vacío con nombre");
+        app.new_session();
+        assert_eq!(app.sessions.len(), 4);
+        assert!(app.cur().title.is_empty());
+    }
+
+    #[tokio::test]
     async fn mouse_interactions() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
@@ -1977,8 +2215,8 @@ mod tests {
         assert_eq!(app.cur().mode, Mode::Agent);
 
         draw(&mut term, &mut app);
-        click(&mut app, |h| matches!(h, Hit::ToggleAuto));
-        assert!(app.cur().auto_approve());
+        click(&mut app, |h| matches!(h, Hit::CycleAgentMode));
+        assert!(app.cur().agent_mode() == AgentMode::Edits);
 
         draw(&mut term, &mut app);
         click(&mut app, |h| matches!(h, Hit::OpenPicker));

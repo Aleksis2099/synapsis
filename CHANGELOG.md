@@ -1,5 +1,14 @@
 # Cambios
 
+## 0.4.0 — 2026-12-18
+
+- Renombrar chats: `F2`, `/rename <nombre>`, doble clic en el panel o el botón `✎`. Con el nombre
+  vacío vuelve al automático.
+- Modos del agente con `Tab`: Preguntar, Aceptar ediciones, Plan (solo lectura) y Auto. También
+  `/plan`, `/auto`, Ctrl+O y clic en el modo.
+- **Cambio de tecla:** `Tab` ya no alterna Chat/Agente; eso es `Shift+Tab` (o Ctrl+T).
+- `/clear` también quita el nombre automático del chat.
+
 ## 0.3.1 — 2026-12-16
 
 - Listo para publicar en GitHub: README nuevo, licencia MIT, `.gitignore` que evita subir secretos.

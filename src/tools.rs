@@ -84,6 +84,27 @@ pub fn needs_approval(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "bash")
 }
 
+/// True if the call edits a file inside `cwd`, following symlinks. `.git` is left
+/// out because its hooks and config can run commands.
+pub fn edits_project_file(name: &str, args: &Value, cwd: &Path) -> bool {
+    if !matches!(name, "write_file" | "edit_file") || s(args, "path").trim().is_empty() {
+        return false;
+    }
+    let path = resolve(cwd, s(args, "path"));
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
+        return false;
+    }
+    let Ok(root) = cwd.canonicalize() else { return false };
+    // New files: check the closest folder that exists. A dangling symlink counts
+    // as existing, and then fails to canonicalize.
+    let Some(base) = path.ancestors().find(|p| p.symlink_metadata().is_ok()) else { return false };
+    let Ok(real) = base.canonicalize() else { return false };
+    let Ok(rest) = path.strip_prefix(base) else { return false };
+    let full = real.join(rest);
+    full.strip_prefix(&root)
+        .is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")))
+}
+
 fn s<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or_default()
 }

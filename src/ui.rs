@@ -17,6 +17,7 @@ use crate::config::Mode;
 use crate::llm::{Message, Role};
 use crate::markdown::{self, Rendered, spans_w, str_w};
 use crate::session::Session;
+use crate::agent::AgentMode;
 use crate::theme::*;
 use crate::tools::{self, PreviewKind};
 
@@ -36,6 +37,24 @@ fn trunc(s: &str, w: usize) -> String {
     }
     out.push('…');
     out
+}
+
+fn agent_color(m: AgentMode) -> ratatui::style::Color {
+    match m {
+        AgentMode::Ask => PURPLE,
+        AgentMode::Edits => GREEN,
+        AgentMode::Plan => CYAN,
+        AgentMode::Auto => ORANGE,
+    }
+}
+
+fn agent_icon(m: AgentMode) -> &'static str {
+    match m {
+        AgentMode::Ask => "?",
+        AgentMode::Edits => "✎",
+        AgentMode::Plan => "≡",
+        AgentMode::Auto => "»",
+    }
 }
 
 fn hovered(app: &App, r: Rect) -> bool {
@@ -125,6 +144,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Modal::ConfirmDelete(i) => draw_confirm(f, app, area, i),
             Modal::Connect(_) => draw_connect(f, app, area),
             Modal::Sudo(_) => draw_sudo(f, app, area),
+            Modal::Rename(_) => draw_rename(f, app, area),
             Modal::None => {}
         }
     }
@@ -163,12 +183,8 @@ fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
     let build_right = |start: Rect| {
         let mut right = Bar::new(start);
         if s.mode == Mode::Agent {
-            let (label, st) = if s.auto_approve() {
-                (" ⚡ auto-aprobar: sí ", bold(ORANGE))
-            } else {
-                (" ⚡ auto-aprobar: no ", fg(DIM))
-            };
-            right.button(app, label, st, Hit::ToggleAuto);
+            let m = s.agent_mode();
+            right.button(app, format!(" {} {} ⇥ ", agent_icon(m), m.label()), bold(agent_color(m)), Hit::CycleAgentMode);
             right.text(" ", Style::default());
         }
         right.button(app, " ? ayuda ", fg(DIM), Hit::Help);
@@ -244,7 +260,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             ("○".to_string(), fg(DIM))
         };
         let show_x = selected || hov;
-        let title_w = w.saturating_sub(if show_x { 6 } else { 4 });
+        let title_w = w.saturating_sub(if show_x { 8 } else { 4 });
         let title_st = if selected { bold(FG) } else { fg(FG) };
         let mut l1 = vec![
             Span::raw(" "),
@@ -253,8 +269,9 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(trunc(&s.display_title(), title_w), title_st),
         ];
         let used = spans_w(&l1);
-        if show_x && w > used + 2 {
-            l1.push(Span::raw(" ".repeat(w - used - 2)));
+        if show_x && w > used + 4 {
+            l1.push(Span::raw(" ".repeat(w - used - 4)));
+            l1.push(Span::styled("✎ ", fg(if selected { CYAN } else { DIM })));
             l1.push(Span::styled("✕", fg(if selected { RED } else { DIM })));
         }
         let when = if s.updated_at.date_naive() == chrono::Local::now().date_naive() {
@@ -273,6 +290,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         );
         hits.push((r, Hit::SelectSession(i)));
         if show_x {
+            hits.push((Rect { x: r.x + r.width.saturating_sub(5), y: r.y, width: 2, height: 1 }, Hit::RenameSession(i)));
             hits.push((Rect { x: r.x + r.width.saturating_sub(3), y: r.y, width: 3, height: 1 }, Hit::DeleteSession(i)));
         }
     }
@@ -318,6 +336,9 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
         Role::User => {
             let g = gutter(BLUE);
             let mut label = vec![Span::styled("Tú", bold(BLUE))];
+            if m.plan == Some(true) {
+                label.push(Span::styled("  ≡ plan", bold(CYAN)));
+            }
             if m.web {
                 label.push(Span::styled("  ⌕ web", bold(CYAN)));
             }
@@ -701,10 +722,21 @@ fn draw_welcome(f: &mut Frame, app: &mut App, area: Rect) {
         Line::from(vec![
             Span::styled("Modo    ", fg(DIM)),
             Span::styled(s.mode.label(), mode_st),
-            Span::styled("  (Tab para cambiar)", fg(FAINT)),
+            Span::styled("  (Shift+Tab para cambiar)", fg(FAINT)),
         ]),
         Some(Hit::SetMode(s.mode.toggle())),
     ));
+    if s.mode == Mode::Agent {
+        let m = s.agent_mode();
+        lines.push((
+            Line::from(vec![
+                Span::styled("Permiso ", fg(DIM)),
+                Span::styled(m.label(), bold(agent_color(m))),
+                Span::styled("  (Tab para cambiar)", fg(FAINT)),
+            ]),
+            Some(Hit::CycleAgentMode),
+        ));
+    }
     lines.push((
         Line::from(vec![
             Span::styled("Carpeta ", fg(DIM)),
@@ -942,30 +974,36 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         BLUE
     };
     let label = if shell_mode { "Shell" } else { mode.label() };
-    let title = Line::from(vec![
-        Span::styled("─ ", fg(color)),
-        Span::styled(format!("{label} "), bold(color)),
-    ]);
+    let mut title = vec![Span::styled("─ ", fg(color)), Span::styled(format!("{label} "), bold(color))];
+    let agent = (mode == Mode::Agent && !shell_mode).then(|| s.agent_mode());
+    let mode_x = area.x + 1 + spans_w(&title) as u16;
+    if let Some(m) = agent {
+        title.push(Span::styled(format!("· {} ", m.label()), bold(agent_color(m))));
+    }
+    let title_w = spans_w(&title) as u16;
+    let mode_hit = Rect { x: mode_x, y: area.y, width: (area.x + 1 + title_w).saturating_sub(mode_x), height: 1 };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(fg(color))
-        .title(title);
+        .title(Line::from(title));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let text = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height };
     app.l_input_text = text;
     app.hits.push((area, Hit::Input));
+    if agent.is_some() {
+        app.hits.push((mode_hit, Hit::CycleAgentMode));
+    }
 
     let w = text.width.max(2) as usize;
     let h = text.height.max(1) as usize;
     app.input.ensure_visible(w, h);
     if app.input.is_empty() {
-        let hint = if mode == Mode::Agent {
-            "Pide algo al agente… (puede leer, editar y ejecutar en esta carpeta)"
-        } else {
-            "Escribe un mensaje…"
+        let hint = match agent {
+            Some(m) => format!("Pide algo al agente… ({})", m.describe()),
+            None => "Escribe un mensaje…".into(),
         };
-        f.render_widget(Paragraph::new(Span::styled(trunc(hint, w), italic(FAINT))), text);
+        f.render_widget(Paragraph::new(Span::styled(trunc(&hint, w), italic(FAINT))), text);
     } else {
         let rows = app.input.visual_rows(w);
         let lines: Vec<Line> = rows
@@ -1004,7 +1042,7 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         " Enter enviar · ⇧Enter nueva línea · ! para la shell "
     };
     let hw = str_w(hint) as u16;
-    if area.width > hw + 20 {
+    if area.width > hw + title_w + 6 {
         let r = Rect { x: area.x + area.width - hw - 2, y: area.y, width: hw, height: 1 };
         f.render_widget(Paragraph::new(Span::styled(hint, fg(FAINT))), r);
     }
@@ -1068,7 +1106,7 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
             let hint = if s.busy() {
                 " Esc detener · Ctrl+N otro chat mientras tanto · F1 ayuda"
             } else {
-                 " / comandos · ! shell · Tab modo · Ctrl+P modelo · Ctrl+N nuevo · Ctrl+B panel · F1 ayuda · Ctrl+Q salir"
+                 " / comandos · ! shell · ⇧Tab chat/agente · Tab permisos · Ctrl+P modelo · Ctrl+N nuevo · F2 renombrar · F1 ayuda · Ctrl+Q salir"
             };
             Span::styled(trunc(hint, left_w), fg(DIM))
         }
@@ -1267,6 +1305,50 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, idx: usize) {
     );
 }
 
+fn draw_rename(f: &mut Frame, app: &mut App, area: Rect) {
+    let rect = centered(area, 60, 9);
+    let boxr = Rect { x: rect.x + 2, y: rect.y + 2, width: rect.width.saturating_sub(4), height: 4 };
+    let bb = Block::bordered().border_type(BorderType::Rounded).border_style(fg(CYAN));
+    let inner = bb.inner(boxr);
+    let text = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    app.l_rename = text;
+    let Modal::Rename(r) = &mut app.modal else { return };
+    let (w, h) = (text.width.max(2) as usize, text.height.max(1) as usize);
+    r.field.ensure_visible(w, h);
+    let lines: Vec<Line> = r
+        .field
+        .visual_rows(w)
+        .iter()
+        .skip(r.field.scroll)
+        .take(h)
+        .map(|&(li, s, e)| Line::from(r.field.lines[li].chars().skip(s).take(e - s).collect::<String>()))
+        .collect();
+    let (row, col) = r.field.cursor_visual(w);
+    let cursor = Position { x: text.x + col as u16, y: text.y + row.saturating_sub(r.field.scroll) as u16 };
+    let empty = r.field.is_empty();
+
+    app.hits.push((area, Hit::CloseModal));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    f.render_widget(modal_block("Renombrar chat", CYAN), rect);
+    f.render_widget(bb, boxr);
+    if empty {
+        let hint = trunc("Vacío: nombre automático (el primer mensaje)", w);
+        f.render_widget(Paragraph::new(Span::styled(hint, italic(FAINT))), text);
+    } else {
+        f.render_widget(Paragraph::new(lines).style(bold(FG)), text);
+    }
+    f.set_cursor_position(cursor);
+    app.hits.push((text, Hit::RenameField));
+    buttons(
+        f,
+        app,
+        rect.y + rect.height - 2,
+        rect,
+        &[("[ Cancelar · Esc ]", DIM, Hit::CloseModal), ("[ Guardar ↵ ]", GREEN, Hit::RenameSubmit)],
+    );
+}
+
 fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
     let rows: &[(&str, &str)] = &[
         ("", "Conversación"),
@@ -1281,11 +1363,13 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("Ctrl+V", "Pegar imagen o texto del portapapeles"),
         ("PgUp / PgDn · rueda", "Desplazar el chat"),
         ("", "Modos y modelos"),
-        ("Tab · Ctrl+T", "Cambiar entre Chat y Agente"),
+        ("Shift+Tab · Ctrl+T", "Cambiar entre Chat y Agente"),
+        ("Tab", "Agente: Preguntar → Aceptar ediciones → Plan → Auto"),
         ("Ctrl+P", "Elegir proveedor y modelo (y conectar otros)"),
-        ("Ctrl+O", "Auto-aprobar herramientas del agente (este chat)"),
+        ("Ctrl+O", "Activar o quitar el modo Auto del agente"),
         ("", "Chats"),
         ("Ctrl+N", "Nuevo chat"),
+        ("F2 · doble clic · ✎", "Cambiar el nombre del chat"),
         ("Alt+↑ / Alt+↓", "Chat anterior / siguiente"),
         ("Ctrl+B", "Mostrar u ocultar el panel"),
         ("Ctrl+Q", "Salir"),
@@ -1298,7 +1382,8 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("/connect [proveedor]", "Añadir un proveedor o su API key"),
         ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),
         ("/new /model /chat /agent", "Nuevo chat, modelo, modo"),
-        ("/auto /clear /cd <dir> /quit", "Auto-aprobar, limpiar, carpeta, salir"),
+        ("/plan /auto /rename <nombre>", "Modo del agente, renombrar el chat"),
+        ("/clear /cd <dir> /quit", "Limpiar, carpeta, salir"),
     ];
     let rect = centered(area, 76, rows.len() as u16 + 4);
     app.hits.push((area, Hit::CloseModal));

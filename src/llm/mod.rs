@@ -70,6 +70,9 @@ pub struct Message {
     /// Sent with `/web`: web tools were offered for this request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web: bool,
+    /// Set when plan mode was on for this message (true) or had just been left (false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<bool>,
     /// `@ruta` tags in a user message, and the file contents sent with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -97,6 +100,7 @@ impl Message {
             skill: None,
             skill_body: None,
             web: false,
+            plan: None,
             files: Vec::new(),
             files_body: None,
             images: Vec::new(),
@@ -270,8 +274,12 @@ pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
             Role::Assistant if m.content.trim().is_empty() => {}
             Role::Tool => {}
             Role::Shell => out.push(Message::user(m.shell_as_context())),
-            Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() => {
+            Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() || m.plan.is_some() => {
                 let mut text = String::new();
+                if let Some(on) = m.plan {
+                    text.push_str(if on { crate::agent::PLAN_ON } else { crate::agent::PLAN_OFF });
+                    text.push_str("\n\n");
+                }
                 if let Some(files) = &m.files_body {
                     text.push_str(files);
                     text.push('\n');

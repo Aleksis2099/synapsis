@@ -126,6 +126,10 @@ pub struct WebConfig {
     /// Run when SearXNG is not answering (empty = never start it).
     #[serde(default = "default_searxng_start")]
     pub start_command: String,
+    /// Program that prints a page as text, for pages that need JavaScript
+    /// (empty = none). Run without a shell; `{url}` is the address.
+    #[serde(default)]
+    pub fetch_command: String,
 }
 
 fn default_searxng() -> String {
@@ -138,7 +142,7 @@ fn default_searxng_start() -> String {
 
 impl Default for WebConfig {
     fn default() -> Self {
-        Self { searxng: default_searxng(), start_command: default_searxng_start() }
+        Self { searxng: default_searxng(), start_command: default_searxng_start(), fetch_command: String::new() }
     }
 }
 
@@ -167,6 +171,8 @@ max_agent_steps = 60
 [web]
 searxng = "http://127.0.0.1:8888"
 start_command = "systemctl --user start searxng"
+# Páginas que necesitan JavaScript: programa que las lee y escribe su texto (ver README).
+# fetch_command = "obscura fetch --dump markdown --timeout 20 --quiet {url}"
 
 # ── Proveedores ──────────────────────────────────────────────────────────────
 # kind = "openai"    → cualquier API compatible con OpenAI (/chat/completions)

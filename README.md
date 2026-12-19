@@ -15,17 +15,17 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 </div>
 
 ```
- ☰  ◆ synapsis v0.4.1 │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
+ ☰  ◆ synapsis        │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
  ＋  Nuevo chat        │ ┃ Tú  ⧉ copiar
  CHATS (3)            │ ┃ Arregla el bug en main.rs por favor
- ◇ Arregla el bu… ✎ ✕ │
-   20:09 · agente     │ ┃ ◆ gemma4:e4b  ⧉ copiar
- ○ Resumen del art…   │ ┃ ▸ Pensamiento · 2 líneas (clic para ver)
-   19:52 · chat       │ ┃ Voy a revisar el archivo.
- ◇ Script de copia…   │ ┃ ⚙ read_file src/main.rs
-   19:37 · agente     │ ┃   ↳      1    fn main() {
-                      │ ┃ ▍ Listo
-                      │ ┃ El problema era un unwrap():
+ ● Trabajo            │
+ ◇ Arregla el bu… ✎ ✕ │ ┃ ◆ gemma4:e4b  ⧉ copiar
+   20:09 · agente     │ ┃ ▸ Pensamiento · 2 líneas (clic para ver)
+ ◇ Script de copia…   │ ┃ Voy a revisar el archivo.
+   19:37 · agente     │ ┃ ⚙ read_file src/main.rs
+ ● Sin grupo          │ ┃   ↳      1    fn main() {
+ ○ Resumen del art…   │ ┃ ▍ Listo
+   19:52 · chat       │ ┃ El problema era un unwrap():
                       │ ┃ ╭─ rust ⧉ copiar
                       │ ┃ │ fn main() { println!("hola"); }
                       │ ┃ ╰─
@@ -47,7 +47,10 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **`/web`**: búsqueda en internet con un SearXNG local, también para modelos locales.
 - **`!comando`**: ejecuta en tu shell (incluso con `sudo`) y el modelo ve la salida.
 - **Skills**: instrucciones reutilizables (`/nombre petición`) que solo se cargan cuando las usas.
-- **Varios chats a la vez**, guardados en disco. Las claves de API se guardan en local con permisos 600.
+- **Varios chats a la vez**, guardados en disco. `Ctrl+R` o `syn -r` continúa uno anterior, y puedes
+  organizarlos en **grupos** con nombre y color (`F3`).
+- **Claves de API** guardadas solo en tu equipo, con permisos 600.
+- **`syn update`** actualiza a la última versión.
 
 ## Instalación
 
@@ -241,6 +244,26 @@ searxng = "http://127.0.0.1:8888"
 start_command = "systemctl --user start searxng"
 ```
 
+### Páginas que necesitan JavaScript (opcional)
+
+Algunas páginas llegan casi vacías porque cargan su contenido con JavaScript. Para esos casos puedes
+indicar un programa que las lea. Está probado con [Obscura](https://github.com/h4ckf0r0day/obscura)
+0.2.9, un navegador sin ventana (44 MB de descarga, Linux x86_64):
+
+```sh
+curl -fsSL https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.9/obscura-x86_64-linux-no-render.tar.gz | tar xz -C ~/.local/bin obscura
+```
+
+Y en la sección `[web]` de `config.toml`:
+
+```toml
+fetch_command = "obscura fetch --dump markdown --timeout 20 --quiet {url}"
+```
+
+Solo se usa cuando la página trae muy poco texto. Sirve cualquier programa que escriba el texto de la
+página; se ejecuta sin shell y sin tus claves de API. No salta los bloqueos contra bots, y algunas
+páginas (Bluesky, por ejemplo) siguen sin leerse. En ese caso se avisa al modelo para que no invente.
+
 ## Modo shell: `!comando`
 
 ```
@@ -300,7 +323,8 @@ Resume el texto del usuario en 3–5 puntos, en su idioma.
 | Chats | `~/.local/share/synapsis/sessions/` |
 | Imágenes pegadas | `~/.local/share/synapsis/images/` (se borran con su chat) |
 
-synapsis no tiene telemetría. Solo se conecta a los proveedores que configures y a tu SearXNG local.
+synapsis no tiene telemetría. Solo se conecta a los proveedores que configures, a tu SearXNG
+local, a las páginas que el modelo abre con `/web` y a GitHub cuando ejecutas `syn update`.
 
 ## Desarrollo
 

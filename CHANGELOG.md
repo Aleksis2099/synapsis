@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.7.0 — 2026-12-19
+
+- `/web` puede leer páginas que necesitan JavaScript con un programa externo opcional, como Obscura:
+  `fetch_command` en la sección `[web]` de `config.toml`. Instrucciones en el README.
+- Si de una página casi no se pudo leer texto, se avisa al modelo para que no invente su contenido.
+- `web_fetch` indica que acepta HTML; algunos sitios, como crates.io, respondían 404 sin eso.
+
 ## 0.6.0 — 2026-12-19
 
 - `syn update` actualiza a la última versión publicada en GitHub, sin tocar chats ni configuración.

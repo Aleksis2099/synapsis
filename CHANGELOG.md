@@ -1,5 +1,13 @@
 # Cambios
 
+## 0.5.0 — 2026-12-19
+
+- Continuar un chat anterior: `Ctrl+R`, `/resume` (o `/continue`) y `syn -r` al arrancar. La lista va
+  del más reciente al más antiguo y se filtra por nombre o grupo.
+- Grupos de chats con nombre y color: `F3` o `/group <nombre>`. El panel los muestra como secciones;
+  clic en `●` cambia el color y clic en el nombre lo renombra.
+- Alt+↑ / Alt+↓ siguen el orden que se ve en el panel.
+
 ## 0.4.1 — 2026-12-19
 
 - Seguridad: `web_fetch` ya no abre direcciones de este equipo ni de la red local, tampoco a través

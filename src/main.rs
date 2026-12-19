@@ -33,6 +33,7 @@ const HELP: &str = "synapsis (syn) — chat y agentes de IA en la terminal
 
 Uso: syn [opciones]
 
+  -r, --resume             Elegir un chat anterior para continuarlo (Enter: el último)
   -a, --agent              Empezar en modo agente
   -m, --model PROV/MODELO  Modelo inicial, p. ej. ollama/qwen3:8b o anthropic/claude-opus-5-5
   -C, --dir CARPETA        Carpeta de trabajo del agente
@@ -49,7 +50,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>> {
-    let mut args = Args { opts: StartOptions { mode: None, model: None }, dir: None, config: None };
+    let mut args = Args { opts: StartOptions { mode: None, model: None, resume: false }, dir: None, config: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +66,7 @@ fn parse_args() -> Result<Option<Args>> {
                 println!("{}", config::config_path().display());
                 return Ok(None);
             }
+            "-r" | "--resume" | "--continue" => args.opts.resume = true,
             "-a" | "--agent" => args.opts.mode = Some(Mode::Agent),
             "-m" | "--model" => {
                 let v = it.next().context("falta el valor de --model")?;
@@ -235,7 +237,7 @@ mod live_tests {
         use crate::llm::{Role, ToolCall};
         use ratatui::{Terminal, backend::TestBackend};
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let mut app = App::new(cfg, "/tmp".into(), StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "gemma4:e4b".into())) });
+        let mut app = App::new(cfg, "/tmp".into(), StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "gemma4:e4b".into())), resume: false });
         app.current = 0;
         let s = app.cur_mut();
         s.push(Message::user("Arregla el bug en **main.rs** por favor"));

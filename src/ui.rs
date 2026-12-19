@@ -10,7 +10,7 @@ use ratatui::widgets::{
 use serde_json::Value;
 
 use crate::agent::Approval;
-use crate::app::{App, EntryKind, Hit, Modal, SelArea, Selection, SlashKind};
+use crate::app::{App, EntryKind, Hit, Modal, Picker, RenameTarget, Row, SelArea, Selection, SlashKind};
 use crate::connect::{self, Field, KeyNeed, PRESETS, Step};
 use crate::config::Auth;
 use crate::config::Mode;
@@ -145,6 +145,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Modal::Connect(_) => draw_connect(f, app, area),
             Modal::Sudo(_) => draw_sudo(f, app, area),
             Modal::Rename(_) => draw_rename(f, app, area),
+            Modal::Resume(_) => draw_resume(f, app, area),
             Modal::None => {}
         }
     }
@@ -210,6 +211,12 @@ fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
 
 // ── sidebar ──────────────────────────────────────────────────────────────────
 
+/// Time of the last message, or the date if it was not today.
+fn when(s: &Session) -> String {
+    let today = s.updated_at.date_naive() == chrono::Local::now().date_naive();
+    s.updated_at.format(if today { "%H:%M" } else { "%d/%m" }).to_string()
+}
+
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::new()
         .borders(Borders::RIGHT)
@@ -236,15 +243,44 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     let list = Rect { y: inner.y + 2, height: inner.height - 2, ..inner };
-    let per_page = (list.height / 2) as usize;
-    app.sidebar_page = per_page;
-    let max_scroll = app.sessions.len().saturating_sub(per_page);
+    let rows = app.sidebar_rows();
+    let height = |r: &[Row]| r.iter().map(Row::height).sum::<u16>();
+    if std::mem::take(&mut app.sidebar_reveal)
+        && let Some(pos) = rows.iter().position(|r| *r == Row::Chat(app.current))
+    {
+        // Show the title of the group too when the chat is its first one.
+        let top = if pos > 0 && matches!(rows[pos - 1], Row::Group(_)) { pos - 1 } else { pos };
+        app.sidebar_scroll = app.sidebar_scroll.min(top);
+        while app.sidebar_scroll < pos && height(&rows[app.sidebar_scroll..=pos]) > list.height {
+            app.sidebar_scroll += 1;
+        }
+    }
+    let max_scroll = (0..rows.len()).find(|&i| height(&rows[i..]) <= list.height).unwrap_or(rows.len().saturating_sub(1));
     app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
     let w = list.width as usize;
     let mut hits = Vec::new();
-    for (row, i) in (app.sidebar_scroll..app.sessions.len()).take(per_page).enumerate() {
+    let mut y = list.y;
+    for row in &rows[app.sidebar_scroll..] {
+        let r = Rect { x: list.x, y, width: list.width, height: row.height() };
+        if r.bottom() > list.bottom() {
+            break;
+        }
+        y = r.bottom();
+        let i = match row {
+            Row::Chat(i) => *i,
+            Row::Group(g) => {
+                let (name, color) = if g.is_empty() { ("Sin grupo", DIM) } else { (g.as_str(), app.group_color(g)) };
+                let bg = if !g.is_empty() && hovered(app, r) { HOVER } else { PANEL };
+                let line = Line::from(Span::styled(trunc(&format!(" ● {name}"), w), bold(color)));
+                f.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), r);
+                if !g.is_empty() {
+                    hits.push((r, Hit::RenameGroup(g.clone())));
+                    hits.push((Rect { width: r.width.min(3), ..r }, Hit::GroupColor(g.clone())));
+                }
+                continue;
+            }
+        };
         let s = &app.sessions[i];
-        let r = Rect { x: list.x, y: list.y + row as u16 * 2, width: list.width, height: 2 };
         let selected = i == app.current;
         let hov = hovered(app, r);
         let bg = if selected { SEL } else if hov { HOVER } else { PANEL };
@@ -274,11 +310,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             l1.push(Span::styled("✎ ", fg(if selected { CYAN } else { DIM })));
             l1.push(Span::styled("✕", fg(if selected { RED } else { DIM })));
         }
-        let when = if s.updated_at.date_naive() == chrono::Local::now().date_naive() {
-            s.updated_at.format("%H:%M").to_string()
-        } else {
-            s.updated_at.format("%d/%m").to_string()
-        };
+        let when = when(s);
         let model = s.model.rsplit('/').next().unwrap_or(&s.model);
         let l2 = Line::from(Span::styled(
             trunc(&format!("   {} · {} · {}", when, s.mode.label().to_lowercase(), model), w),
@@ -1126,28 +1158,23 @@ fn modal_block(title: &str, color: ratatui::style::Color) -> Block<'static> {
         .style(Style::default().bg(PANEL2))
 }
 
-fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
-    let entries = app.picker_entries();
+/// Box with a search line, shared by the lists of models and chats. Returns the
+/// area of the list, or None if it does not fit.
+fn picker_frame(f: &mut Frame, app: &mut App, area: Rect, title: &str, hint: &str, filter: &str) -> Option<Rect> {
     let rect = centered(area, (area.width * 7 / 10).max(50), (area.height * 7 / 10).max(14));
     app.hits.push((area, Hit::CloseModal));
     app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    let block = modal_block("Elegir modelo", BLUE).title_bottom(
-        Line::from(Span::styled(
-            " ↑↓ mover · Enter elegir · Esc cerrar · Ctrl+R recargar · escribe proveedor/modelo para uno propio ",
-            fg(DIM),
-        ))
-        .right_aligned(),
-    );
+    let block = modal_block(title, BLUE)
+        .title_bottom(Line::from(Span::styled(format!(" {hint} "), fg(DIM))).right_aligned());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     if inner.height < 4 {
-        return;
+        return None;
     }
-    let Modal::Picker(p) = &mut app.modal else { return };
     let search = Line::from(vec![
         Span::styled(" Buscar: ", fg(DIM)),
-        Span::styled(p.filter.clone(), bold(FG)),
+        Span::styled(filter.to_string(), bold(FG)),
         Span::styled("▏", fg(BLUE)),
     ]);
     f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });
@@ -1155,14 +1182,68 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(Span::styled("─".repeat(inner.width as usize), fg(BORDER))),
         Rect { y: inner.y + 1, height: 1, ..inner },
     );
-    let list = Rect { y: inner.y + 2, height: inner.height - 2, ..inner };
-    let h = list.height as usize;
+    Some(Rect { y: inner.y + 2, height: inner.height - 2, ..inner })
+}
+
+/// Keep the selected row of a list of `len` rows visible in `h` lines.
+fn picker_scroll(p: &mut Picker, len: usize, h: usize) {
     if p.sel < p.scroll {
         p.scroll = p.sel.saturating_sub(1);
     } else if p.sel >= p.scroll + h {
         p.scroll = p.sel + 1 - h;
     }
-    p.scroll = p.scroll.min(entries.len().saturating_sub(h));
+    p.scroll = p.scroll.min(len.saturating_sub(h));
+}
+
+/// Previous chats, to continue one.
+fn draw_resume(f: &mut Frame, app: &mut App, area: Rect) {
+    let entries = app.resume_entries();
+    let Modal::Resume(p) = &app.modal else { return };
+    let filter = p.filter.clone();
+    let hint = "↑↓ mover · Enter continuar · Esc cerrar · escribe para buscar";
+    let Some(list) = picker_frame(f, app, area, "Continuar un chat", hint, &filter) else { return };
+    let h = list.height as usize;
+    let Modal::Resume(p) = &mut app.modal else { return };
+    picker_scroll(p, entries.len(), h);
+    let (sel, scroll) = (p.sel, p.scroll);
+    if entries.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled("    Ningún chat coincide", italic(DIM))), list);
+    }
+    for (row, (pos, &i)) in entries.iter().enumerate().skip(scroll).take(h).enumerate() {
+        let r = Rect { y: list.y + row as u16, height: 1, ..list };
+        let w = r.width as usize;
+        let s = &app.sessions[i];
+        let group = if s.group.is_empty() { String::new() } else { trunc(&format!("● {}", s.group), w / 3) };
+        let right = format!("  {} ", when(s));
+        let title = trunc(&s.display_title(), w.saturating_sub(4 + str_w(&group) + str_w(&right)));
+        let gap = w.saturating_sub(2 + str_w(&title) + str_w(&group) + str_w(&right));
+        let line = Line::from(vec![
+            Span::styled(format!("  {title}"), fg(FG)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(group, fg(app.group_color(&s.group))),
+            Span::styled(right, fg(DIM)),
+        ]);
+        let st = if pos == sel {
+            Style::default().bg(SEL).add_modifier(Modifier::BOLD)
+        } else if hovered(app, r) {
+            Style::default().bg(HOVER)
+        } else {
+            Style::default()
+        };
+        f.render_widget(Paragraph::new(line).style(st), r);
+        app.hits.push((r, Hit::ResumeEntry(i)));
+    }
+}
+
+fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
+    let entries = app.picker_entries();
+    let Modal::Picker(p) = &app.modal else { return };
+    let filter = p.filter.clone();
+    let hint = "↑↓ mover · Enter elegir · Esc cerrar · Ctrl+R recargar · escribe proveedor/modelo para uno propio";
+    let Some(list) = picker_frame(f, app, area, "Elegir modelo", hint, &filter) else { return };
+    let h = list.height as usize;
+    let Modal::Picker(p) = &mut app.modal else { return };
+    picker_scroll(p, entries.len(), h);
     let (sel, scroll) = (p.sel, p.scroll);
     let (cur_p, cur_m) = (app.cur().provider.clone(), app.cur().model.clone());
     let mut hits = Vec::new();
@@ -1306,7 +1387,14 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, idx: usize) {
 }
 
 fn draw_rename(f: &mut Frame, app: &mut App, area: Rect) {
-    let rect = centered(area, 60, 9);
+    let Modal::Rename(r) = &app.modal else { return };
+    let (title, hint) = match &r.target {
+        RenameTarget::Title(_) => ("Renombrar chat", "Vacío: nombre automático (el primer mensaje)"),
+        RenameTarget::ChatGroup(_) => ("Grupo del chat", "Vacío: sin grupo"),
+        RenameTarget::Group(_) => ("Renombrar grupo", "Vacío: deshacer el grupo (no borra los chats)"),
+    };
+    let groups = if matches!(r.target, RenameTarget::ChatGroup(_)) { app.groups() } else { Vec::new() };
+    let rect = centered(area, 60, if groups.is_empty() { 9 } else { 11 });
     let boxr = Rect { x: rect.x + 2, y: rect.y + 2, width: rect.width.saturating_sub(4), height: 4 };
     let bb = Block::bordered().border_type(BorderType::Rounded).border_style(fg(CYAN));
     let inner = bb.inner(boxr);
@@ -1330,16 +1418,33 @@ fn draw_rename(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.push((area, Hit::CloseModal));
     app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    f.render_widget(modal_block("Renombrar chat", CYAN), rect);
+    f.render_widget(modal_block(title, CYAN), rect);
     f.render_widget(bb, boxr);
     if empty {
-        let hint = trunc("Vacío: nombre automático (el primer mensaje)", w);
-        f.render_widget(Paragraph::new(Span::styled(hint, italic(FAINT))), text);
+        f.render_widget(Paragraph::new(Span::styled(trunc(hint, w), italic(FAINT))), text);
     } else {
         f.render_widget(Paragraph::new(lines).style(bold(FG)), text);
     }
     f.set_cursor_position(cursor);
     app.hits.push((text, Hit::RenameField));
+    if !groups.is_empty() {
+        // Existing groups: click one, or Tab to go through them.
+        let row = Rect { x: rect.x + 2, y: rect.y + 6, width: rect.width.saturating_sub(4), height: 1 };
+        f.render_widget(Paragraph::new(Span::styled("Tab:", fg(DIM))), row);
+        let mut x = row.x + 5;
+        for g in groups {
+            let label = format!("● {g}");
+            let r = Rect { x, width: str_w(&label) as u16, ..row };
+            if r.right() > row.right() {
+                f.render_widget(Paragraph::new(Span::styled("…", fg(DIM))), Rect { width: 1, ..r }.intersection(row));
+                break;
+            }
+            let st = fg(app.group_color(&g)).bg(if hovered(app, r) { HOVER } else { PANEL2 });
+            f.render_widget(Paragraph::new(Span::styled(label, st)), r);
+            app.hits.push((r, Hit::PickGroup(g)));
+            x = r.right() + 2;
+        }
+    }
     buttons(
         f,
         app,
@@ -1369,12 +1474,15 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("Ctrl+O", "Activar o quitar el modo Auto del agente"),
         ("", "Chats"),
         ("Ctrl+N", "Nuevo chat"),
+        ("Ctrl+R · /resume", "Continuar un chat anterior"),
+        ("F3 · /group <nombre>", "Poner el chat en un grupo"),
         ("F2 · doble clic · ✎", "Cambiar el nombre del chat"),
         ("Alt+↑ / Alt+↓", "Chat anterior / siguiente"),
         ("Ctrl+B", "Mostrar u ocultar el panel"),
         ("Ctrl+Q", "Salir"),
         ("", "Ratón"),
         ("clic", "Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir"),
+        ("título de un grupo", "● cambia el color · el nombre, renombrar"),
         ("arrastrar borde", "Cambiar el ancho del panel lateral"),
         ("arrastrar sobre texto", "Seleccionar y copiar al soltar"),
         ("soltar archivos", "Imágenes se adjuntan · otros se etiquetan con @"),

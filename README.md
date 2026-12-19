@@ -101,6 +101,7 @@ cargo install --path .     # deja `syn` en ~/.cargo/bin
 ```sh
 syn                              # abre la interfaz
 syn --agent -C ~/mi-proyecto     # modo agente en esa carpeta
+syn -r                           # continuar un chat anterior (Enter: el último)
 syn -m ollama/gemma4:e4b         # con un modelo concreto (proveedor/modelo)
 syn --help
 ```
@@ -151,7 +152,9 @@ la lista.
 | Tab | Permisos del agente: Preguntar → Aceptar ediciones → Plan → Auto |
 | Ctrl+P | Elegir modelo |
 | Ctrl+N | Nuevo chat |
+| Ctrl+R | Buscar un chat anterior y continuarlo |
 | F2 | Cambiar el nombre del chat |
+| F3 | Poner el chat en un grupo |
 | Alt+↑ / Alt+↓ | Chat anterior / siguiente |
 | Esc · Ctrl+C | Detener la respuesta |
 | Ctrl+O | Activar o quitar el modo Auto del agente |
@@ -162,8 +165,17 @@ la lista.
 | F1 | Ayuda |
 | Ctrl+Q | Salir |
 
-Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/group`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+
+## Grupos de chats
+
+Con `F3` o `/group nombre` pones el chat en un grupo. El panel lateral muestra cada grupo como una
+sección con su color, y los chats sin grupo al final.
+
+- Clic en el `●` del grupo: cambia el color. Clic en su nombre: renombrarlo.
+- Con el nombre vacío, el chat sale del grupo (`F3`) o el grupo se deshace (clic en el título). Los chats no se borran.
+- Un grupo existe mientras tenga algún chat.
 
 ## Ratón y copiar
 

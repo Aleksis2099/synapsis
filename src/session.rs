@@ -16,6 +16,7 @@ use crate::llm::{Message, Role, ToolCall, Usage};
 use crate::markdown::Rendered;
 
 pub const MAX_TITLE: usize = 100;
+pub const MAX_GROUP: usize = 30;
 
 #[derive(Serialize, Deserialize)]
 pub struct Session {
@@ -25,6 +26,9 @@ pub struct Session {
     /// The user chose the title, so it is never replaced by an automatic one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
+    /// Name of its group in the sidebar; empty = none. A group exists while a chat uses it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     #[serde(default)]
@@ -100,6 +104,7 @@ impl Session {
             id: uuid::Uuid::new_v4().simple().to_string(),
             title: String::new(),
             renamed: false,
+            group: String::new(),
             created_at: now,
             updated_at: now,
             provider: provider.into(),
@@ -119,9 +124,14 @@ impl Session {
         if self.title.is_empty() { "Nuevo chat".into() } else { self.title.clone() }
     }
 
+    /// It has messages, or a name or group chosen by the user.
+    pub fn worth_keeping(&self) -> bool {
+        !self.messages.is_empty() || self.renamed || !self.group.is_empty()
+    }
+
     /// Nothing in it worth keeping: "new chat" can reuse it.
     pub fn is_blank(&self) -> bool {
-        self.messages.is_empty() && !self.renamed && !self.busy()
+        !self.worth_keeping() && !self.busy()
     }
 
     pub fn agent_mode(&self) -> AgentMode {
@@ -177,7 +187,7 @@ impl Session {
     }
 
     pub fn save(&self) {
-        if (self.messages.is_empty() && !self.renamed) || cfg!(test) {
+        if !self.worth_keeping() || cfg!(test) {
             return;
         }
         let dir = Self::dir();

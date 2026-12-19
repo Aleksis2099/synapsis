@@ -21,10 +21,11 @@ use crate::config::{Config, Mode, State};
 use crate::connect::{self, Connect};
 use crate::input::Input;
 use crate::llm::{Client, Message, Role};
-use crate::session::{MAX_TITLE, PendingApproval, Session, Streaming};
+use crate::session::{MAX_GROUP, MAX_TITLE, PendingApproval, Session, Streaming};
 use crate::shell;
 use crate::mentions;
 use crate::skills::{self, Skill};
+use crate::theme::GROUP_COLORS;
 
 #[derive(Clone, Debug)]
 pub enum Hit {
@@ -34,6 +35,11 @@ pub enum Hit {
     RenameSession(usize),
     RenameSubmit,
     RenameField,
+    /// Group chosen in the group dialog.
+    PickGroup(String),
+    RenameGroup(String),
+    GroupColor(String),
+    ResumeEntry(usize),
     ToggleSidebar,
     SetMode(Mode),
     OpenPicker,
@@ -80,6 +86,7 @@ pub struct SlashItem {
 
 const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
     ("new", "", "Nuevo chat", SlashKind::Command),
+    ("resume", "", "Continuar un chat anterior", SlashKind::Command),
     ("model", "", "Elegir proveedor y modelo", SlashKind::Command),
     ("connect", "[proveedor]", "Añadir un proveedor o su API key", SlashKind::Command),
     ("chat", "", "Cambiar a modo chat", SlashKind::Command),
@@ -87,6 +94,7 @@ const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
     ("plan", "", "Agente en modo plan: solo lee y propone", SlashKind::Command),
     ("auto", "", "Agente en modo auto: no pide permiso (este chat)", SlashKind::Command),
     ("rename", "[nombre]", "Cambiar el nombre de este chat", SlashKind::Command),
+    ("group", "[nombre]", "Poner este chat en un grupo", SlashKind::Command),
     ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", SlashKind::CommandArg),
     ("skills", "", "Ver las skills instaladas", SlashKind::Command),
@@ -133,12 +141,42 @@ pub enum Modal {
     Connect(Connect),
     Sudo(SudoPrompt),
     Rename(Rename),
+    /// Search a previous chat; `sel` is an index in `resume_entries()`.
+    Resume(Picker),
 }
 
-/// Dialog to change the name of a chat.
+/// What the name dialog changes. Chats go by id.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RenameTarget {
+    Title(String),
+    ChatGroup(String),
+    Group(String),
+}
+
+/// Dialog to change the name of a chat or of a group.
 pub struct Rename {
-    pub session: String,
+    pub target: RenameTarget,
     pub field: Input,
+}
+
+impl Rename {
+    fn room(&self) -> usize {
+        let max = if matches!(self.target, RenameTarget::Title(_)) { MAX_TITLE } else { MAX_GROUP };
+        max.saturating_sub(self.field.lines[0].chars().count())
+    }
+}
+
+/// Row of the sidebar. `Group("")` is the title of the chats without a group.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Row {
+    Group(String),
+    Chat(usize),
+}
+
+impl Row {
+    pub fn height(&self) -> u16 {
+        if matches!(self, Row::Group(_)) { 1 } else { 2 }
+    }
 }
 
 /// Password dialog for a `!sudo …` command.
@@ -215,8 +253,10 @@ pub struct App {
     pub pending_images: Vec<String>,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
+    /// First visible row of `sidebar_rows()`.
     pub sidebar_scroll: usize,
-    pub sidebar_page: usize,
+    /// Scroll to the current chat in the next frame.
+    pub sidebar_reveal: bool,
     pub status: Option<(String, Instant, bool)>,
     pub spinner: usize,
     pub quit: bool,
@@ -251,6 +291,8 @@ pub struct App {
 pub struct StartOptions {
     pub mode: Option<Mode>,
     pub model: Option<(String, String)>,
+    /// Start in the list of previous chats.
+    pub resume: bool,
 }
 
 impl App {
@@ -307,7 +349,7 @@ impl App {
             last_chat_click: None,
             pending_images: Vec::new(),
             sidebar_scroll: 0,
-            sidebar_page: 0,
+            sidebar_reveal: true,
             status: None,
             spinner: 0,
             quit: false,
@@ -339,7 +381,11 @@ impl App {
                 app.input.push_history(m.content.clone());
             }
         }
+        app.sync_group_colors();
         app.fetch_models();
+        if opts.resume {
+            app.open_resume();
+        }
         app
     }
 
@@ -554,6 +600,7 @@ impl App {
     // ── sessions ────────────────────────────────────────────────────────────
 
     pub fn new_session(&mut self) {
+        self.sidebar_reveal = true;
         if self.cur().is_blank() {
             return;
         }
@@ -568,7 +615,6 @@ impl App {
             self.sessions.insert(0, Session::new(&p, &m, mode));
         }
         self.current = 0;
-        self.sidebar_scroll = 0;
     }
 
     fn open_image(&mut self, path: &str) {
@@ -595,11 +641,182 @@ impl App {
             let s = self.cur_mut();
             s.rt.unread = false;
             s.rt.follow = true;
-            if idx < self.sidebar_scroll {
-                self.sidebar_scroll = idx;
-            } else if self.sidebar_page > 0 && idx >= self.sidebar_scroll + self.sidebar_page {
-                self.sidebar_scroll = idx + 1 - self.sidebar_page;
+            self.sidebar_reveal = true;
+        }
+    }
+
+    /// Chat above or below the current one, as the sidebar shows them.
+    fn select_step(&mut self, delta: i32) {
+        let chats: Vec<usize> =
+            self.sidebar_rows().into_iter().filter_map(|r| if let Row::Chat(i) = r { Some(i) } else { None }).collect();
+        let pos = chats.iter().position(|&i| i == self.current).unwrap_or(0) as i32;
+        self.select(chats[(pos + delta).clamp(0, chats.len() as i32 - 1) as usize]);
+    }
+
+    // ── groups ──────────────────────────────────────────────────────────────
+
+    /// Names of the groups in use, in alphabetical order.
+    pub fn groups(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.sessions.iter().map(|s| s.group.clone()).filter(|g| !g.is_empty()).collect();
+        out.sort_by_key(|g| (g.to_lowercase(), g.clone()));
+        out.dedup();
+        out
+    }
+
+    pub fn sidebar_rows(&self) -> Vec<Row> {
+        let groups = self.groups();
+        let mut rows = Vec::new();
+        for g in groups.iter().cloned().chain([String::new()]) {
+            let chats: Vec<Row> = (0..self.sessions.len()).filter(|&i| self.sessions[i].group == g).map(Row::Chat).collect();
+            if !groups.is_empty() && !chats.is_empty() {
+                rows.push(Row::Group(g));
             }
+            rows.extend(chats);
+        }
+        rows
+    }
+
+    pub fn group_color(&self, group: &str) -> ratatui::style::Color {
+        GROUP_COLORS[self.state.group_colors.get(group).copied().unwrap_or(0) % GROUP_COLORS.len()]
+    }
+
+    /// Give a color to new groups and forget the ones that no chat uses.
+    fn sync_group_colors(&mut self) {
+        let groups = self.groups();
+        let before = self.state.group_colors.clone();
+        let colors = &mut self.state.group_colors;
+        colors.retain(|g, _| groups.contains(g));
+        for g in groups {
+            let free = (0..GROUP_COLORS.len()).find(|c| !colors.values().any(|v| v == c));
+            let next = free.unwrap_or(colors.len() % GROUP_COLORS.len());
+            colors.entry(g).or_insert(next);
+        }
+        if *colors != before {
+            self.state.save();
+        }
+    }
+
+    fn cycle_group_color(&mut self, group: &str) {
+        if let Some(c) = self.state.group_colors.get_mut(group) {
+            *c = (*c + 1) % GROUP_COLORS.len();
+            self.state.save();
+        }
+    }
+
+    /// Tidy a typed name; "trabajo" becomes "Trabajo" if that group exists (and is not `except`).
+    fn group_name(&self, name: &str, except: &str) -> String {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name: String = name.chars().take(MAX_GROUP).collect::<String>().trim_end().into();
+        let known = self.groups().into_iter().find(|g| g != except && g.to_lowercase() == name.to_lowercase());
+        known.unwrap_or(name)
+    }
+
+    /// Move a chat to a group (empty: to none).
+    fn set_group(&mut self, id: &str, name: &str) {
+        let name = self.group_name(name, "");
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
+        s.group = name.clone();
+        if !s.worth_keeping() {
+            s.delete_file();
+        }
+        s.save();
+        self.sync_group_colors();
+        self.sidebar_reveal = true;
+        let msg = if name.is_empty() { "Chat sin grupo".into() } else { format!("Chat en el grupo «{name}»") };
+        self.set_status(msg, false);
+    }
+
+    /// Rename a group, joining it to another if the name is taken. An empty
+    /// name undoes the group; its chats stay.
+    fn rename_group(&mut self, old: &str, name: &str) {
+        let name = self.group_name(name, old);
+        if name == old {
+            return;
+        }
+        if let Some(c) = self.state.group_colors.remove(old) {
+            self.state.group_colors.entry(name.clone()).or_insert(c);
+        }
+        for s in self.sessions.iter_mut().filter(|s| s.group == old) {
+            s.group = name.clone();
+            if !s.worth_keeping() {
+                s.delete_file();
+            }
+            s.save();
+        }
+        self.sync_group_colors();
+        self.state.save();
+        self.sidebar_reveal = true;
+        let msg = if name.is_empty() {
+            format!("Grupo «{old}» deshecho; sus chats siguen aquí")
+        } else {
+            format!("Grupo «{old}» → «{name}»")
+        };
+        self.set_status(msg, false);
+    }
+
+    // ── resume ──────────────────────────────────────────────────────────────
+
+    /// Previous chats that match the filter, the most recent first.
+    pub fn resume_entries(&self) -> Vec<usize> {
+        let filter = match &self.modal {
+            Modal::Resume(p) => p.filter.to_lowercase(),
+            _ => String::new(),
+        };
+        let mut out: Vec<usize> = (0..self.sessions.len())
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                i != self.current
+                    && !s.is_blank()
+                    && format!("{} {}", s.group, s.display_title()).to_lowercase().contains(&filter)
+            })
+            .collect();
+        out.sort_by_key(|&i| std::cmp::Reverse(self.sessions[i].updated_at));
+        out
+    }
+
+    fn open_resume(&mut self) {
+        if self.resume_entries().is_empty() {
+            self.set_status("No hay otros chats que continuar", false);
+        } else {
+            self.modal = Modal::Resume(Picker::default());
+        }
+    }
+
+    fn resume_move(&mut self, delta: i32) {
+        let last = self.resume_entries().len().saturating_sub(1) as i32;
+        if let Modal::Resume(p) = &mut self.modal {
+            p.sel = (p.sel as i32 + delta).clamp(0, last) as usize;
+        }
+    }
+
+    fn resume_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let entries = self.resume_entries();
+        let Modal::Resume(p) = &mut self.modal else { return };
+        match k.code {
+            KeyCode::Esc => self.modal = Modal::None,
+            KeyCode::Enter => {
+                if let Some(&i) = entries.get(p.sel) {
+                    self.modal = Modal::None;
+                    self.select(i);
+                }
+            }
+            KeyCode::Up => self.resume_move(-1),
+            // Ctrl+R again goes down the list, like in a shell.
+            KeyCode::Down => self.resume_move(1),
+            KeyCode::Char('r') if ctrl => self.resume_move(1),
+            KeyCode::PageUp => self.resume_move(-10),
+            KeyCode::PageDown => self.resume_move(10),
+            KeyCode::Char('u') if ctrl => *p = Picker::default(),
+            KeyCode::Backspace => {
+                p.filter.pop();
+                p.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.filter.push(c);
+                p.sel = 0;
+            }
+            _ => {}
         }
     }
 
@@ -618,20 +835,30 @@ impl App {
         if self.current > idx || self.current >= self.sessions.len() {
             self.current = self.current.saturating_sub(1);
         }
+        self.sync_group_colors();
         self.set_status(format!("Chat «{}» borrado", s.display_title()), false);
     }
 
     fn open_rename(&mut self, idx: usize) {
         let Some(s) = self.sessions.get(idx) else { return };
+        self.open_name_dialog(RenameTarget::Title(s.id.clone()), &s.title.clone());
+    }
+
+    fn open_name_dialog(&mut self, target: RenameTarget, text: &str) {
         let mut field = Input::new();
-        field.set_text(&s.title);
-        self.modal = Modal::Rename(Rename { session: s.id.clone(), field });
+        field.set_text(text);
+        self.modal = Modal::Rename(Rename { target, field });
+    }
+
+    fn open_group(&mut self) {
+        let (id, group) = (self.cur().id.clone(), self.cur().group.clone());
+        self.open_name_dialog(RenameTarget::ChatGroup(id), &group);
     }
 
     fn rename(&mut self, id: &str, name: &str) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         s.rename(name);
-        if s.messages.is_empty() && !s.renamed {
+        if !s.worth_keeping() {
             s.delete_file();
         }
         s.save();
@@ -645,14 +872,21 @@ impl App {
 
     fn rename_submit(&mut self) {
         if let Modal::Rename(r) = std::mem::replace(&mut self.modal, Modal::None) {
-            self.rename(&r.session, &r.field.text());
+            let text = r.field.text();
+            match r.target {
+                RenameTarget::Title(id) => self.rename(&id, &text),
+                RenameTarget::ChatGroup(id) => self.set_group(&id, &text),
+                RenameTarget::Group(old) => self.rename_group(&old, &text),
+            }
         }
     }
 
     fn rename_key(&mut self, k: KeyEvent) {
         let word = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let groups = self.groups();
         let Modal::Rename(r) = &mut self.modal else { return };
+        let room = r.room();
         let f = &mut r.field;
         match k.code {
             KeyCode::Esc => self.modal = Modal::None,
@@ -670,7 +904,11 @@ impl App {
             KeyCode::Right => f.right(),
             KeyCode::Home => f.home(),
             KeyCode::End => f.end(),
-            KeyCode::Char(c) if !ctrl && f.lines[0].chars().count() < MAX_TITLE => f.insert_char(c),
+            KeyCode::Tab if matches!(r.target, RenameTarget::ChatGroup(_)) && !groups.is_empty() => {
+                let next = groups.iter().position(|g| *g == f.text()).map_or(0, |i| (i + 1) % groups.len());
+                f.set_text(&groups[next]);
+            }
+            KeyCode::Char(c) if !ctrl && room > 0 => f.insert_char(c),
             _ => {}
         }
     }
@@ -781,6 +1019,7 @@ impl App {
                 let s = self.sessions.remove(self.current);
                 self.sessions.insert(0, s);
                 self.current = 0;
+                self.sidebar_reveal = true;
             }
             self.run_shell(cmd);
             return;
@@ -852,6 +1091,7 @@ impl App {
             let s = self.sessions.remove(self.current);
             self.sessions.insert(0, s);
             self.current = 0;
+            self.sidebar_reveal = true;
         }
         self.start_run(self.current);
     }
@@ -860,6 +1100,12 @@ impl App {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
             "/new" => self.new_session(),
+            "/resume" | "/continue" | "/continuar" => self.open_resume(),
+            "/group" | "/grupo" if arg.trim().is_empty() => self.open_group(),
+            "/group" | "/grupo" => {
+                let id = self.cur().id.clone();
+                self.set_group(&id, arg);
+            }
             "/skills" => self.list_skills(),
             "/model" | "/models" => self.open_picker(),
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
@@ -1381,8 +1627,12 @@ impl App {
                     p.filter.push_str(text.trim());
                     self.picker_reset_sel();
                 }
+                Modal::Resume(p) => {
+                    p.filter.push_str(text.trim());
+                    p.sel = 0;
+                }
                 Modal::Rename(r) => {
-                    let room = MAX_TITLE.saturating_sub(r.field.lines[0].chars().count());
+                    let room = r.room();
                     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     r.field.insert_str(&line.chars().take(room).collect::<String>());
                 }
@@ -1501,6 +1751,10 @@ impl App {
                 self.rename_key(k);
                 return;
             }
+            Modal::Resume(_) => {
+                self.resume_key(k);
+                return;
+            }
             Modal::Help => {
                 self.modal = Modal::None;
                 return;
@@ -1600,11 +1854,13 @@ impl App {
             KeyCode::Tab => self.cycle_agent_mode(),
             KeyCode::F(1) => self.modal = Modal::Help,
             KeyCode::F(2) => self.open_rename(self.current),
+            KeyCode::F(3) => self.open_group(),
+            KeyCode::Char('r') if ctrl => self.open_resume(),
             KeyCode::Enter if shift || alt => self.input.newline(),
             KeyCode::Char('j') if ctrl => self.input.newline(),
             KeyCode::Enter => self.send(),
-            KeyCode::Up if alt || ctrl => self.select(self.current.saturating_sub(1)),
-            KeyCode::Down if alt || ctrl => self.select((self.current + 1).min(self.sessions.len() - 1)),
+            KeyCode::Up if alt || ctrl => self.select_step(-1),
+            KeyCode::Down if alt || ctrl => self.select_step(1),
             KeyCode::PageUp => self.scroll_messages(-(self.l_messages.height as i32 - 2).max(1)),
             KeyCode::PageDown => self.scroll_messages((self.l_messages.height as i32 - 2).max(1)),
             KeyCode::Home if ctrl => {
@@ -1827,6 +2083,10 @@ impl App {
             self.picker_move(delta.signum());
             return;
         }
+        if let Modal::Resume(_) = self.modal {
+            self.resume_move(delta.signum());
+            return;
+        }
         if let Modal::Connect(c) = &mut self.modal {
             if c.step == connect::Step::Choose {
                 let n = connect::filtered(&c.filter).len();
@@ -1844,7 +2104,7 @@ impl App {
             let n = self.slash_items().len();
             self.slash_sel = (self.slash_sel as i32 + delta.signum()).clamp(0, n as i32 - 1) as usize;
         } else if self.l_sidebar.contains(pos) {
-            let max = self.sessions.len().saturating_sub(1);
+            let max = self.sidebar_rows().len().saturating_sub(1);
             self.sidebar_scroll =
                 (self.sidebar_scroll as i32 + delta.signum()).clamp(0, max as i32) as usize;
         } else if self.l_input.contains(pos) {
@@ -1883,6 +2143,19 @@ impl App {
             }
             Hit::RenameSession(i) => self.open_rename(i),
             Hit::RenameSubmit => self.rename_submit(),
+            Hit::RenameGroup(g) => self.open_name_dialog(RenameTarget::Group(g.clone()), &g),
+            Hit::GroupColor(g) => self.cycle_group_color(&g),
+            Hit::PickGroup(g) => {
+                if let Modal::Rename(Rename { target: RenameTarget::ChatGroup(id), .. }) =
+                    std::mem::replace(&mut self.modal, Modal::None)
+                {
+                    self.set_group(&id, &g);
+                }
+            }
+            Hit::ResumeEntry(i) => {
+                self.modal = Modal::None;
+                self.select(i);
+            }
             Hit::RenameField => {
                 let r = self.l_rename;
                 if let Modal::Rename(m) = &mut self.modal {
@@ -2047,7 +2320,7 @@ mod tests {
     #[tokio::test]
     async fn select_to_copy_and_paste_images() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         app.sessions.insert(0, Session::new("ollama", "m", Mode::Chat));
         app.current = 0;
@@ -2111,7 +2384,7 @@ mod tests {
     #[tokio::test]
     async fn agent_modes_and_rename() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         app.sessions = vec![Session::new("ollama", "m", Mode::Chat), Session::new("ollama", "m", Mode::Chat)];
         app.sessions[1].push(Message::user("otro chat"));
@@ -2192,7 +2465,7 @@ mod tests {
         assert!(app.current == 1 && matches!(app.modal, Modal::None));
         draw(&mut term, &mut app);
         click(&mut app, |h| matches!(h, Hit::SelectSession(1)));
-        assert!(matches!(&app.modal, Modal::Rename(r) if r.session == app.sessions[1].id));
+        assert!(matches!(&app.modal, Modal::Rename(r) if r.target == RenameTarget::Title(app.sessions[1].id.clone())));
         key(&mut app, KeyCode::Esc);
 
         // A named empty chat is kept: "new chat" does not reuse it.
@@ -2203,10 +2476,210 @@ mod tests {
         assert!(app.cur().title.is_empty());
     }
 
+    /// App with a blank current chat and one chat per title, the first the most recent.
+    fn app_with_chats(titles: &[&str]) -> App {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
+        let mut app = App::new(cfg, "/tmp".into(), opts);
+        app.state = State::default();
+        app.sessions = vec![Session::new("ollama", "m", Mode::Chat)];
+        for (i, t) in titles.iter().enumerate() {
+            let mut s = Session::new("ollama", "m", Mode::Chat);
+            s.push(Message::user(*t));
+            s.updated_at -= chrono::Duration::minutes(i as i64);
+            app.sessions.push(s);
+        }
+        app.sidebar_visible = true;
+        app
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
+    }
+
+    #[tokio::test]
+    async fn resume_a_chat() {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut app = app_with_chats(&["Receta de pan", "Informe mensual", "Viaje a Oaxaca"]);
+        app.set_group(&app.sessions[2].id.clone(), "Trabajo");
+
+        // Ctrl+R and Enter: back to the last chat. The blank one is never listed.
+        ctrl(&mut app, 'r');
+        assert_eq!(app.resume_entries(), [1, 2, 3]);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.current == 1 && matches!(app.modal, Modal::None));
+        // The order is by date, not by position; the current chat is left out.
+        app.sessions[3].updated_at = chrono::Local::now() + chrono::Duration::minutes(1);
+        app.slash_command("/continue");
+        assert_eq!(app.resume_entries(), [3, 2]);
+        ctrl(&mut app, 'r');
+        key(&mut app, KeyCode::Down);
+        assert!(matches!(&app.modal, Modal::Resume(p) if p.sel == 1));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.current, 1);
+        // Search by title or group, and click.
+        app.slash_command("/resume");
+        typ(&mut app, "TRABA");
+        assert_eq!(app.resume_entries(), [2]);
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Continuar un chat") && screen.contains("● Trabajo"));
+        click(&mut app, |h| matches!(h, Hit::ResumeEntry(2)));
+        assert!(app.current == 2 && matches!(app.modal, Modal::None));
+        // No match: Enter does nothing.
+        ctrl(&mut app, 'r');
+        typ(&mut app, "zzz");
+        assert!(draw(&mut term, &mut app).contains("Ningún chat coincide"));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.current == 2 && matches!(app.modal, Modal::Resume(_)));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.input.is_empty());
+
+        let mut empty = app_with_chats(&[]);
+        ctrl(&mut empty, 'r');
+        assert!(matches!(empty.modal, Modal::None) && empty.status_text().is_some());
+    }
+
+    #[tokio::test]
+    async fn chat_groups() {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut app = app_with_chats(&["uno", "dos", "tres"]);
+        let chats = |rows: Vec<Row>| rows.into_iter().filter(|r| matches!(r, Row::Chat(_))).collect::<Vec<_>>();
+        assert_eq!(app.sidebar_rows(), [Row::Chat(0), Row::Chat(1), Row::Chat(2), Row::Chat(3)]);
+        assert!(!draw(&mut term, &mut app).contains("Sin grupo"));
+
+        // F3 types a new group; its name is tidied.
+        app.select(2);
+        key(&mut app, KeyCode::F(3));
+        typ(&mut app, "  Trabajo   fijo ");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sessions[2].group, "Trabajo fijo");
+        // Same group with other capitals; another group with another color.
+        app.select(3);
+        app.slash_command("/group trabajo FIJO");
+        assert_eq!(app.sessions[3].group, "Trabajo fijo");
+        app.select(1);
+        app.slash_command("/grupo Casa");
+        assert_ne!(app.group_color("Casa"), app.group_color("Trabajo fijo"));
+        let rows = [
+            Row::Group("Casa".into()),
+            Row::Chat(1),
+            Row::Group("Trabajo fijo".into()),
+            Row::Chat(2),
+            Row::Chat(3),
+            Row::Group("".into()),
+            Row::Chat(0),
+        ];
+        assert_eq!(app.sidebar_rows(), rows);
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("● Casa") && screen.contains("● Trabajo fijo") && screen.contains("● Sin grupo"));
+
+        // Alt+arrows follow what is on screen.
+        let mut seen = vec![app.current];
+        for _ in 0..4 {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+            seen.push(app.current);
+        }
+        assert_eq!(seen, [1, 2, 3, 0, 0]);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(app.current, 3);
+
+        // A click on the dot changes the color only.
+        let color = app.group_color("Casa");
+        click(&mut app, |h| matches!(h, Hit::GroupColor(g) if g == "Casa"));
+        assert!(app.group_color("Casa") != color && matches!(app.modal, Modal::None));
+        for _ in 1..GROUP_COLORS.len() {
+            app.cycle_group_color("Casa");
+        }
+        assert_eq!(app.group_color("Casa"), color);
+
+        // In the dialog, Tab goes through the groups and a click chooses one.
+        app.select(0);
+        key(&mut app, KeyCode::F(3));
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Tab);
+        assert!(matches!(&app.modal, Modal::Rename(r) if r.field.text() == "Trabajo fijo"));
+        assert!(draw(&mut term, &mut app).contains("Grupo del chat"));
+        click(&mut app, |h| matches!(h, Hit::PickGroup(g) if g == "Casa"));
+        assert_eq!(app.sessions[0].group, "Casa");
+        // A grouped empty chat is kept: "new chat" does not reuse it.
+        app.new_session();
+        assert_eq!(app.sessions.len(), 5);
+
+        // Rename from the title keeps the color; also when only the capitals change.
+        draw(&mut term, &mut app);
+        let r = app.hits.iter().find(|(_, h)| matches!(h, Hit::RenameGroup(g) if g == "Casa")).unwrap().0;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x + 5, r.y);
+        assert!(matches!(&app.modal, Modal::Rename(r) if r.target == RenameTarget::Group("Casa".into())));
+        ctrl(&mut app, 'u');
+        typ(&mut app, "CASA");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!((app.groups(), app.group_color("CASA")), (vec!["CASA".into(), "Trabajo fijo".into()], color));
+        // A name already taken joins both groups; an empty one undoes it. No chat is lost.
+        app.rename_group("CASA", "trabajo fijo");
+        assert_eq!(app.groups(), ["Trabajo fijo"]);
+        assert_eq!(app.state.group_colors.len(), 1);
+        app.rename_group("Trabajo fijo", "");
+        assert!(app.groups().is_empty() && app.state.group_colors.is_empty());
+        assert_eq!(chats(app.sidebar_rows()).len(), 5);
+
+        // Deleting the last chat of a group forgets its color.
+        app.slash_command(&format!("/group {}", "x".repeat(80)));
+        assert_eq!(app.cur().group.chars().count(), MAX_GROUP);
+        app.delete_session(app.current);
+        assert!(app.state.group_colors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sidebar_keeps_the_current_chat_visible() {
+        let titles: Vec<String> = (0..20).map(|i| format!("chat{i:02}")).collect();
+        let mut app = app_with_chats(&titles.iter().map(|t| t.as_str()).collect::<Vec<_>>());
+        for i in 1..=20 {
+            let id = app.sessions[i].id.clone();
+            app.set_group(&id, ["A", "B", ""][i % 3]);
+        }
+        for height in [9, 10, 15] {
+            let mut term = Terminal::new(TestBackend::new(100, height)).unwrap();
+            let order = app.sidebar_rows();
+            for row in order.iter().chain(order.iter().rev()) {
+                let Row::Chat(i) = *row else { continue };
+                app.select(i);
+                draw(&mut term, &mut app);
+                assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::SelectSession(n) if *n == i)), "{i} at {height}");
+            }
+            // The wheel can leave it behind, and reaches the last row.
+            app.select(order.iter().find_map(|r| if let Row::Chat(i) = r { Some(*i) } else { None }).unwrap());
+            for _ in 0..40 {
+                draw(&mut term, &mut app);
+                let r = app.l_sidebar;
+                mouse(&mut app, MouseEventKind::ScrollDown, r.x + 2, r.y + 3);
+            }
+            draw(&mut term, &mut app);
+            let Some(Row::Chat(last)) = order.last() else { panic!() };
+            assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::SelectSession(n) if n == last)));
+        }
+        // A new chat goes below the groups, in view.
+        let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        app.sessions[0].push(Message::user("ya no está vacío"));
+        app.select(1);
+        app.new_session();
+        assert!(draw(&mut term, &mut app).contains("Nuevo chat  "));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::SelectSession(0))));
+    }
+
+    #[test]
+    fn chats_from_older_versions_load() {
+        let s = Session::new("ollama", "m", Mode::Chat);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("group"));
+        assert_eq!(serde_json::from_str::<Session>(&json).unwrap().group, "");
+        let old: State = serde_json::from_str(r#"{"provider":"ollama","model":"m"}"#).unwrap();
+        assert!(old.group_colors.is_empty());
+    }
+
     #[tokio::test]
     async fn mouse_interactions() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
 
@@ -2303,7 +2776,7 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, crate::config::DEFAULT_CONFIG).unwrap();
         let cfg = Config::load(Some(path.clone())).unwrap();
-        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
 
@@ -2402,7 +2875,7 @@ mod tests {
     async fn shell_mode() {
         use crate::llm::{Role, prepare_history};
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
@@ -2469,7 +2942,7 @@ mod tests {
     async fn slash_menu_and_skills() {
         use crate::llm::prepare_history;
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, "/tmp".into(), opts);
         let root = std::env::temp_dir().join(format!("synapsis-sk-{}", std::process::id()));
         std::fs::create_dir_all(root.join("resumir")).unwrap();
@@ -2510,7 +2983,7 @@ mod tests {
         app.input.clear();
 
         // Mouse: click the skill.
-        typ(&mut app, "/resu");
+        typ(&mut app, "/resumi");
         draw(&mut term, &mut app);
         click(&mut app, |h| matches!(h, Hit::SlashItem(0)));
         assert_eq!(app.input.text(), "/resumir ");
@@ -2539,7 +3012,7 @@ mod tests {
         std::fs::write(root.join("src/main.rs"), "fn main() { println!(\"hola\"); }").unwrap();
         std::fs::write(root.join("notas.txt"), "comprar pan").unwrap();
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())) };
+        let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
         let mut app = App::new(cfg, root.clone(), opts);
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
 

@@ -1,6 +1,6 @@
 //! Configuration (~/.config/synapsis/config.toml) and app state paths.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -381,6 +381,9 @@ pub struct State {
     pub sidebar_width: Option<u16>,
     #[serde(default)]
     pub sidebar_hidden: bool,
+    /// Chat group → index in `theme::GROUP_COLORS`.
+    #[serde(default)]
+    pub group_colors: BTreeMap<String, usize>,
 }
 
 impl State {

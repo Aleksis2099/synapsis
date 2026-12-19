@@ -19,6 +19,9 @@ pub const SELECT: Color = Color::Rgb(58, 78, 132);
 pub const HOVER: Color = Color::Rgb(37, 42, 65);
 pub const BORDER: Color = Color::Rgb(59, 66, 97);
 
+/// Colors a chat group can have, in the order they are given out.
+pub const GROUP_COLORS: [Color; 7] = [BLUE, GREEN, ORANGE, PURPLE, CYAN, YELLOW, RED];
+
 pub fn fg(c: Color) -> Style {
     Style::default().fg(c)
 }

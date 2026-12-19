@@ -15,7 +15,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 </div>
 
 ```
- ☰  ◆ synapsis v0.4.0 │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
+ ☰  ◆ synapsis v0.4.1 │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
  ＋  Nuevo chat        │ ┃ Tú  ⧉ copiar
  CHATS (3)            │ ┃ Arregla el bug en main.rs por favor
  ◇ Arregla el bu… ✎ ✕ │
@@ -203,7 +203,8 @@ El contenido va **solo en ese mensaje**. Los binarios no se envían y los archiv
 ```
 
 En ese mensaje el modelo recibe `web_search` (busca con tu SearXNG local) y `web_fetch` (abre una
-página como texto). Sin `/web` no se envía nada extra. El contenido web se marca como no fiable.
+página como texto). Sin `/web` no se envía nada extra. El contenido web se marca como no fiable,
+y `web_fetch` no abre direcciones de tu equipo ni de tu red local.
 
 Necesita SearXNG. `./install.sh --searxng` lo instala en tu usuario, sin Docker ni sudo, como un
 servicio de systemd de usuario que solo escucha en `127.0.0.1:8888`. No arranca con el sistema:

@@ -1,5 +1,10 @@
 # Cambios
 
+## 0.4.1 — 2026-12-19
+
+- Seguridad: `web_fetch` ya no abre direcciones de este equipo ni de la red local, tampoco a través
+  de redirecciones o de nombres que apunten a ellas. Una página maliciosa podía pedírselo al modelo.
+
 ## 0.4.0 — 2026-12-18
 
 - Renombrar chats: `F2`, `/rename <nombre>`, doble clic en el panel o el botón `✎`. Con el nombre

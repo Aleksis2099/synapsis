@@ -133,9 +133,11 @@ check_rust() {
 
 # ── source code ───────────────────────────────────────────────────────────────
 
-# If the script runs from a clone of the repository, build that clone.
+# If the script runs from a clone of the repository, build that clone. Not when
+# it comes from a pipe (`curl … | bash`, `syn update`): then there is no script file.
 local_checkout() {
     local here
+    [ -f "${BASH_SOURCE[0]:-}" ] || return 1
     here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || return 1
     [ -f "$here/Cargo.toml" ] && grep -q '^name = "synapsis"' "$here/Cargo.toml" && echo "$here"
 }
@@ -339,7 +341,7 @@ main() {
     check_path
     echo
     printf '%s¡Listo!%s Ejecuta %ssyn%s y usa %s/connect%s para añadir un proveedor.\n' "$GRN$B" "$RST" "$B" "$RST" "$B" "$RST"
-    echo "Actualizar más tarde: vuelve a ejecutar este instalador."
+    echo "Actualizar más tarde: syn update"
 }
 
 main "$@"

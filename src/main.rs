@@ -14,6 +14,7 @@ mod skills;
 mod theme;
 mod tools;
 mod ui;
+mod update;
 mod web;
 
 use std::io::stdout;
@@ -32,6 +33,7 @@ use crate::config::{Config, Mode};
 const HELP: &str = "synapsis (syn) — chat y agentes de IA en la terminal
 
 Uso: syn [opciones]
+     syn update            Actualizar a la última versión de GitHub
 
   -r, --resume             Elegir un chat anterior para continuarlo (Enter: el último)
   -a, --agent              Empezar en modo agente
@@ -92,6 +94,9 @@ fn restore_terminal(kb: bool) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("update") {
+        return update::run().await;
+    }
     config::migrate_from_aitui();
     let Some(args) = parse_args()? else { return Ok(()) };
     if let Some(dir) = &args.dir {

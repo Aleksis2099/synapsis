@@ -77,10 +77,22 @@ El instalador:
 
 | Opción | Qué hace |
 |---|---|
-| `./install.sh` | Instala o **actualiza** (vuelve a ejecutarlo para actualizar) |
+| `./install.sh` | Instala synapsis |
 | `./install.sh --searxng` | Además instala SearXNG en tu usuario para `/web` |
 | `./install.sh --uninstall` | Quita el programa y conserva tus chats y configuración |
 | `./install.sh --purge` | Quita el programa y borra también configuración, claves y chats |
+
+### Actualizar
+
+```sh
+syn update
+```
+
+Si hay una versión nueva en GitHub, la descarga, la compila y reemplaza `syn`. Tus chats y tu
+configuración no se tocan. synapsis nunca se actualiza solo.
+
+Con una versión anterior a la 0.6.0, que no tiene `syn update`, repite el comando `curl` de arriba.
+Si trabajas en tu propia copia del repositorio: `git pull && ./install.sh`.
 
 ### A mano
 
@@ -103,6 +115,7 @@ syn                              # abre la interfaz
 syn --agent -C ~/mi-proyecto     # modo agente en esa carpeta
 syn -r                           # continuar un chat anterior (Enter: el último)
 syn -m ollama/gemma4:e4b         # con un modelo concreto (proveedor/modelo)
+syn update                       # actualizar a la última versión
 syn --help
 ```
 

@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.6.0 — 2026-12-19
+
+- `syn update` actualiza a la última versión publicada en GitHub, sin tocar chats ni configuración.
+  Si ya la tienes, no hace nada.
+- El instalador con `curl … | bash` siempre descarga de GitHub; antes, dentro de una copia del
+  proyecto, compilaba esa copia.
+
 ## 0.5.0 — 2026-12-19
 
 - Continuar un chat anterior: `Ctrl+R`, `/resume` (o `/continue`) y `syn -r` al arrancar. La lista va

@@ -390,6 +390,9 @@ pub struct State {
     /// Chat group → index in `theme::GROUP_COLORS`.
     #[serde(default)]
     pub group_colors: BTreeMap<String, usize>,
+    /// Name in `theme::THEMES`.
+    #[serde(default)]
+    pub theme: String,
 }
 
 impl State {

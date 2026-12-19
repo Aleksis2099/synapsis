@@ -20,12 +20,12 @@ use crate::images;
 use crate::config::{Config, Mode, State};
 use crate::connect::{self, Connect};
 use crate::input::Input;
-use crate::llm::{Client, Message, Role};
+use crate::llm::{Client, Message, Role, live};
 use crate::session::{MAX_GROUP, MAX_TITLE, PendingApproval, Session, Streaming};
 use crate::shell;
 use crate::mentions;
 use crate::skills::{self, Skill};
-use crate::theme::GROUP_COLORS;
+use crate::theme::{self, GROUP_COLORS, THEMES};
 
 #[derive(Clone, Debug)]
 pub enum Hit {
@@ -40,6 +40,7 @@ pub enum Hit {
     RenameGroup(String),
     GroupColor(String),
     ResumeEntry(usize),
+    PickTheme(usize),
     ToggleSidebar,
     SetMode(Mode),
     OpenPicker,
@@ -96,6 +97,9 @@ const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
     ("rename", "[nombre]", "Cambiar el nombre de este chat", SlashKind::Command),
     ("group", "[nombre]", "Poner este chat en un grupo", SlashKind::Command),
     ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
+    ("retry", "", "Repetir la última respuesta", SlashKind::Command),
+    ("compact", "", "Resumir el chat para que el modelo no olvide", SlashKind::Command),
+    ("theme", "", "Cambiar los colores", SlashKind::Command),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", SlashKind::CommandArg),
     ("skills", "", "Ver las skills instaladas", SlashKind::Command),
     ("clear", "", "Vaciar este chat", SlashKind::Command),
@@ -143,6 +147,8 @@ pub enum Modal {
     Rename(Rename),
     /// Search a previous chat; `sel` is an index in `resume_entries()`.
     Resume(Picker),
+    /// `App::theme` is the one being previewed; the saved one is in `State`.
+    Theme,
 }
 
 /// What the name dialog changes. Chats go by id.
@@ -251,6 +257,8 @@ pub struct App {
     last_chat_click: Option<(String, Instant)>,
     /// Images pasted into the input, numbered by position: `[Imagen #1]` is the first.
     pub pending_images: Vec<String>,
+    /// Index in `THEMES`.
+    pub theme: usize,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     /// First visible row of `sidebar_rows()`.
@@ -330,6 +338,7 @@ impl App {
         sessions.insert(0, Session::new(&provider, &model, mode));
 
         let mut app = App {
+            theme: theme::index(&state.theme),
             sidebar_visible: !state.sidebar_hidden,
             sidebar_width: state.sidebar_width.unwrap_or(30),
             cfg,
@@ -377,10 +386,11 @@ impl App {
             l_rename: Rect::default(),
         };
         for s in &app.sessions {
-            if let Some(m) = s.messages.iter().rev().find(|m| m.role == Role::User) {
+            if let Some(m) = s.messages.iter().rev().find(|m| m.role == Role::User && !m.summary) {
                 app.input.push_history(m.content.clone());
             }
         }
+        app.sessions[0].cwd = app.cwd.to_string_lossy().into();
         app.sync_group_colors();
         app.fetch_models();
         if opts.resume {
@@ -615,6 +625,23 @@ impl App {
             self.sessions.insert(0, Session::new(&p, &m, mode));
         }
         self.current = 0;
+        self.sessions[0].cwd = self.cwd.to_string_lossy().into();
+    }
+
+    /// Work in the folder of the current chat.
+    fn enter_chat_dir(&mut self) {
+        let dir = PathBuf::from(&self.cur().cwd);
+        if dir.as_os_str().is_empty() || dir == self.cwd {
+            return;
+        }
+        if dir.is_dir() {
+            let _ = std::env::set_current_dir(&dir);
+            self.cwd = dir;
+            self.set_status(format!("Carpeta de este chat: {}", self.cwd.display()), false);
+        } else {
+            let msg = format!("Ya no existe la carpeta de este chat ({}). Se usa {}", dir.display(), self.cwd.display());
+            self.set_status(msg, true);
+        }
     }
 
     fn open_image(&mut self, path: &str) {
@@ -642,6 +669,7 @@ impl App {
             s.rt.unread = false;
             s.rt.follow = true;
             self.sidebar_reveal = true;
+            self.enter_chat_dir();
         }
     }
 
@@ -837,6 +865,7 @@ impl App {
         }
         self.sync_group_colors();
         self.set_status(format!("Chat «{}» borrado", s.display_title()), false);
+        self.enter_chat_dir();
     }
 
     fn open_rename(&mut self, idx: usize) {
@@ -1015,28 +1044,13 @@ impl App {
             }
             self.input.push_history(text.clone());
             self.input.clear();
-            if self.current != 0 && !self.is_cd(&cmd) {
-                let s = self.sessions.remove(self.current);
-                self.sessions.insert(0, s);
-                self.current = 0;
-                self.sidebar_reveal = true;
+            if !self.is_cd(&cmd) {
+                self.bring_to_front();
             }
             self.run_shell(cmd);
             return;
         }
-        if self.cur().model.is_empty() {
-            self.set_status("Elige un modelo primero", true);
-            self.open_picker();
-            return;
-        }
-        let provider = self.cur().provider.clone();
-        let Some(pcfg) = self.cfg.provider(&provider) else {
-            self.set_status(format!("Proveedor desconocido: {provider}"), true);
-            return;
-        };
-        if !pcfg.is_ready() {
-            let env = pcfg.api_key_env.clone().unwrap_or_default();
-            self.set_status(format!("Falta la API key de {provider}: exporta {env}"), true);
+        if !self.model_ready() {
             return;
         }
         self.input.push_history(text.clone());
@@ -1070,13 +1084,7 @@ impl App {
             msg.files_body = Some(body);
         }
         msg.files = tags;
-        if self.cur().mode == Mode::Agent {
-            let was = self.cur().messages.iter().rev().find_map(|m| m.plan);
-            msg.plan = match self.cur().agent_mode() {
-                AgentMode::Plan => Some(true),
-                _ => (was == Some(true)).then_some(false),
-            };
-        }
+        msg.plan = self.plan_notice(self.cur().messages.len());
         if !warnings.is_empty() {
             self.set_status(warnings.join(" · "), true);
         }
@@ -1087,13 +1095,119 @@ impl App {
         let s = self.cur_mut();
         s.push(msg);
         s.save();
+        self.bring_to_front();
+        self.start_run(self.current, false);
+    }
+
+    fn bring_to_front(&mut self) {
         if self.current != 0 {
             let s = self.sessions.remove(self.current);
             self.sessions.insert(0, s);
             self.current = 0;
             self.sidebar_reveal = true;
         }
-        self.start_run(self.current);
+    }
+
+    /// The current chat has a model that can be asked; says why if not.
+    fn model_ready(&mut self) -> bool {
+        if self.cur().model.is_empty() {
+            self.set_status("Elige un modelo primero", true);
+            self.open_picker();
+            return false;
+        }
+        let provider = self.cur().provider.clone();
+        let Some(pcfg) = self.cfg.provider(&provider) else {
+            self.set_status(format!("Proveedor desconocido: {provider}"), true);
+            return false;
+        };
+        if !pcfg.is_ready() {
+            let env = pcfg.api_key_env.clone().unwrap_or_default();
+            self.set_status(format!("Falta la API key de {provider}: exporta {env}"), true);
+            return false;
+        }
+        true
+    }
+
+    /// What message number `at` has to tell the model about plan mode.
+    fn plan_notice(&self, at: usize) -> Option<bool> {
+        let s = self.cur();
+        if s.mode != Mode::Agent {
+            return None;
+        }
+        let was = live(&s.messages[..at]).iter().rev().find_map(|m| m.plan);
+        match s.agent_mode() {
+            AgentMode::Plan => Some(true),
+            _ => (was == Some(true)).then_some(false),
+        }
+    }
+
+    /// `/retry`: answer the last message again, maybe with another model.
+    fn retry(&mut self) {
+        if self.cur().busy() {
+            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+            return;
+        }
+        let msgs = &self.cur().messages;
+        let last = msgs.iter().rposition(|m| m.role == Role::User);
+        let Some(at) = last.filter(|&i| !msgs[i].summary) else {
+            self.set_status("No hay ninguna respuesta que repetir", false);
+            return;
+        };
+        if !self.model_ready() {
+            return;
+        }
+        let plan = self.plan_notice(at);
+        let s = self.cur_mut();
+        s.messages[at].plan = plan;
+        // The old answer goes; what the user ran with `!` since then stays.
+        let tail = s.messages.split_off(at + 1);
+        let tools = tail.iter().any(|m| m.role == Role::Tool);
+        s.messages.extend(tail.into_iter().filter(|m| m.role == Role::Shell));
+        s.rt.cache.clear();
+        s.rt.expanded.clear();
+        s.save();
+        self.selection = None;
+        self.bring_to_front();
+        self.start_run(self.current, false);
+        let note = if tools { " (lo que ya cambió en tus archivos no se deshace)" } else { "" };
+        self.set_status(format!("Repitiendo la respuesta{note}"), false);
+    }
+
+    /// `/compact`: from here on the model gets a summary instead of the whole chat.
+    fn compact(&mut self) {
+        if self.cur().busy() {
+            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+        } else if !live(&self.cur().messages).iter().any(|m| m.role == Role::Assistant) {
+            self.set_status("Todavía no hay nada que resumir", false);
+        } else if self.model_ready() {
+            self.start_run(self.current, true);
+            self.set_status("Resumiendo el chat…", false);
+        }
+    }
+
+    // ── theme ───────────────────────────────────────────────────────────────
+
+    fn theme_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => self.close_theme(),
+            KeyCode::Enter => self.save_theme(self.theme),
+            KeyCode::Up => self.theme = self.theme.checked_sub(1).unwrap_or(THEMES.len() - 1),
+            KeyCode::Down => self.theme = (self.theme + 1) % THEMES.len(),
+            _ => {}
+        }
+    }
+
+    fn save_theme(&mut self, theme: usize) {
+        self.theme = theme;
+        self.state.theme = THEMES[theme].name.into();
+        self.state.save();
+        self.modal = Modal::None;
+    }
+
+    /// Leave the list without choosing: back to the saved theme.
+    fn close_theme(&mut self) {
+        self.theme = theme::index(&self.state.theme);
+        self.modal = Modal::None;
     }
 
     fn slash_command(&mut self, text: &str) -> bool {
@@ -1106,6 +1220,9 @@ impl App {
                 let id = self.cur().id.clone();
                 self.set_group(&id, arg);
             }
+            "/retry" | "/reintentar" => self.retry(),
+            "/compact" => self.compact(),
+            "/theme" | "/tema" => self.modal = Modal::Theme,
             "/skills" => self.list_skills(),
             "/model" | "/models" => self.open_picker(),
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
@@ -1304,6 +1421,10 @@ impl App {
             Ok(p) if p.is_dir() => {
                 self.cwd = p;
                 let _ = std::env::set_current_dir(&self.cwd);
+                let dir = self.cwd.to_string_lossy().into();
+                let s = self.cur_mut();
+                s.cwd = dir;
+                s.save();
                 self.set_status(format!("Carpeta: {}", self.cwd.display()), false);
             }
             _ => self.set_status(format!("No existe la carpeta {target}"), true),
@@ -1362,6 +1483,7 @@ impl App {
         let tx = self.tx.clone();
         let cwd = self.cwd.clone();
         let s = &mut self.sessions[idx];
+        s.cwd = cwd.to_string_lossy().into();
         s.rt.run = run;
         s.rt.stream = Some(Streaming { shell: Some(command.clone()), ..Default::default() });
         s.rt.follow = true;
@@ -1415,7 +1537,8 @@ impl App {
         }
     }
 
-    fn start_run(&mut self, idx: usize) {
+    /// Ask the model to answer, or to summarize the chat.
+    fn start_run(&mut self, idx: usize, compact: bool) {
         let run = self.next_run;
         self.next_run += 1;
         let s = &self.sessions[idx];
@@ -1434,16 +1557,17 @@ impl App {
             web: {
                 // Offered for a `/web` message; kept once used so later turns stay valid.
                 let last_web = s.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| m.web);
-                let used = s.messages.iter().any(|m| m.tool_calls.iter().any(|c| crate::web::is_web_tool(&c.name)));
+                let used = live(&s.messages).iter().any(|m| m.tool_calls.iter().any(|c| crate::web::is_web_tool(&c.name)));
                 (last_web || used).then(|| self.cfg.web.clone())
             },
             tx: self.tx.clone(),
         };
         let s = &mut self.sessions[idx];
+        s.cwd = ctx.cwd.to_string_lossy().into();
         s.rt.run = run;
         s.rt.stream = Some(Streaming::default());
         s.rt.follow = true;
-        s.rt.task = Some(tokio::spawn(agent::run(ctx)));
+        s.rt.task = Some(if compact { tokio::spawn(agent::compact(ctx)) } else { tokio::spawn(agent::run(ctx)) });
     }
 
     fn stop(&mut self, idx: usize) {
@@ -1565,6 +1689,12 @@ impl App {
                 s.save();
             }
             RunEvent::ToolRunning(call) => stream.running = Some(call),
+            RunEvent::Summary(m, usage) => {
+                s.usage.input += usage.input;
+                s.usage.output += usage.output;
+                s.push(m);
+                s.save();
+            }
             RunEvent::ShellDone(m) => {
                 *stream = Streaming::default();
                 s.push(m);
@@ -1753,6 +1883,10 @@ impl App {
             }
             Modal::Resume(_) => {
                 self.resume_key(k);
+                return;
+            }
+            Modal::Theme => {
+                self.theme_key(k);
                 return;
             }
             Modal::Help => {
@@ -2087,6 +2221,10 @@ impl App {
             self.resume_move(delta.signum());
             return;
         }
+        if let Modal::Theme = self.modal {
+            self.theme = (self.theme as i32 + delta.signum()).clamp(0, THEMES.len() as i32 - 1) as usize;
+            return;
+        }
         if let Modal::Connect(c) = &mut self.modal {
             if c.step == connect::Step::Choose {
                 let n = connect::filtered(&c.filter).len();
@@ -2195,6 +2333,8 @@ impl App {
                 self.drag = Some(Drag::Scrollbar);
                 self.scrollbar_jump(y);
             }
+            Hit::PickTheme(i) => self.save_theme(i),
+            Hit::CloseModal if matches!(self.modal, Modal::Theme) => self.close_theme(),
             Hit::CloseModal => self.modal = Modal::None,
             Hit::ConfirmDelete(yes) => {
                 if let Modal::ConfirmDelete(i) = self.modal {
@@ -2230,8 +2370,13 @@ pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(90));
     let mut status_shown = false;
     let mut dirty = true;
+    let mut cursor_theme = 0;
     loop {
         if dirty {
+            if cursor_theme != app.theme {
+                cursor_theme = app.theme;
+                crossterm::execute!(std::io::stdout(), crossterm::style::Print(theme::cursor_color(cursor_theme)))?;
+            }
             terminal.draw(|f| crate::ui::draw(f, &mut app))?;
             dirty = false;
         }
@@ -2664,6 +2809,219 @@ mod tests {
         app.new_session();
         assert!(draw(&mut term, &mut app).contains("Nuevo chat  "));
         assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::SelectSession(0))));
+    }
+
+    /// OpenAI-compatible server that answers each request with the next reply
+    /// (`!` first: HTTP 500), and the bodies it received.
+    async fn fake_model(replies: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, replies) = (seen.clone(), replies.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut s, _) = server.accept().await.unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                let body = loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some((_, body)) = text.split_once("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str(body)
+                    {
+                        break v;
+                    }
+                };
+                log.lock().unwrap().push(body);
+                let (status, out) = match reply.strip_prefix('!') {
+                    Some(e) => ("500 Error", e.to_string()),
+                    None => {
+                        let v = serde_json::json!({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]});
+                        ("200 OK", format!("data: {v}\n\ndata: [DONE]\n\n"))
+                    }
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                s.write_all((head + &out).as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    async fn wait_answer(app: &mut App) {
+        while app.cur().busy() {
+            let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_and_compact() {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let (url, seen) = fake_model(&["mala", "buena", "!roto", "Le gusta el té.", "tres"]).await;
+        let mut app = app_with_chats(&["otro"]);
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        let texts = |app: &App| app.cur().messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>();
+        let sent = |n: usize| seen.lock().unwrap()[n]["messages"].clone();
+
+        // Nothing to repeat or summarize yet.
+        app.slash_command("/retry");
+        app.slash_command("/compact");
+        assert!(!app.cur().busy() && app.cur().messages.is_empty());
+
+        app.input.set_text("hola");
+        app.send();
+        app.slash_command("/retry");
+        assert_eq!(app.cur().messages.len(), 1, "not while it answers");
+        wait_answer(&mut app).await;
+        assert_eq!(texts(&app), ["hola", "mala"]);
+        // The answer is replaced, with the model chosen now; a later `!command` stays.
+        app.cur_mut().push(Message::shell("ls", "a.txt".into(), Some(0)));
+        app.cur_mut().model = "otro-modelo".into();
+        app.slash_command("/retry");
+        wait_answer(&mut app).await;
+        assert_eq!(texts(&app), ["hola", "a.txt", "buena"]);
+        assert_eq!(seen.lock().unwrap()[1]["model"], "otro-modelo");
+        assert!(!sent(1).to_string().contains("mala"));
+
+        // If the summary fails, the chat stays as it was.
+        app.slash_command("/compact");
+        wait_answer(&mut app).await;
+        assert!(app.cur().messages.iter().all(|m| !m.summary) && app.cur().messages.last().unwrap().is_error);
+        app.slash_command("/compact");
+        wait_answer(&mut app).await;
+        assert!(sent(3).to_string().contains("buena"));
+        assert!(app.cur().messages.last().unwrap().summary && texts(&app)[0] == "hola");
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Resumen del chat") && !screen.contains("gusta el té") && screen.contains("buena"));
+        let at = app.cur().messages.len() - 1;
+        click(&mut app, |h| matches!(h, Hit::ToggleExpand(i) if *i == at));
+        assert!(draw(&mut term, &mut app).contains("Le gusta el té."));
+        // Right after a summary there is no answer to repeat, nor anything new to summarize.
+        let n = app.cur().messages.len();
+        app.slash_command("/retry");
+        app.slash_command("/compact");
+        assert!(!app.cur().busy() && app.cur().messages.len() == n);
+
+        // From now on only the summary and what follows are sent.
+        app.input.set_text("sigue");
+        app.send();
+        wait_answer(&mut app).await;
+        let last = sent(4).to_string();
+        assert!(last.contains("Le gusta el té.") && last.contains("sigue") && !last.contains("buena"), "{last}");
+        // It survives being saved, and older versions ignore the mark.
+        let json = serde_json::to_string(app.cur()).unwrap();
+        assert!(serde_json::from_str::<Session>(&json).unwrap().messages[at].summary);
+        assert!(!serde_json::to_string(&Message::user("x")).unwrap().contains("summary"));
+    }
+
+    #[tokio::test]
+    async fn retry_updates_the_plan_notice() {
+        let mut app = app_with_chats(&[]);
+        app.cur_mut().mode = Mode::Agent;
+        app.cur().set_agent_mode(AgentMode::Plan);
+        app.input.set_text("haz algo");
+        app.send();
+        app.stop(app.current);
+        assert_eq!(app.cur().messages[0].plan, Some(true));
+        app.cur().set_agent_mode(AgentMode::Ask);
+        app.slash_command("/retry");
+        app.stop(app.current);
+        assert_eq!(app.cur().messages[0].plan, None);
+        // After a summary the model no longer knows about plan mode: nothing to undo.
+        let mut plan = Message::user("a");
+        plan.plan = Some(true);
+        let mut summary = Message::user("b");
+        summary.summary = true;
+        app.cur_mut().messages = vec![plan, summary];
+        assert_eq!(app.plan_notice(1), Some(false));
+        assert_eq!(app.plan_notice(2), None);
+    }
+
+    #[tokio::test]
+    async fn each_chat_has_its_folder() {
+        let mut app = app_with_chats(&["viejo", "borrado"]);
+        app.change_dir("/usr");
+        assert_eq!(app.cur().cwd, "/usr");
+        app.cur_mut().push(Message::user("en usr"));
+        // A new chat starts where you are, and keeps its own folder after that.
+        app.new_session();
+        assert_eq!(app.cur().cwd, "/usr");
+        app.change_dir("/etc");
+        app.select(1);
+        assert_eq!((app.cwd.to_str().unwrap(), app.cur().title.as_str()), ("/usr", "en usr"));
+        app.select(0);
+        assert_eq!(app.cwd, PathBuf::from("/etc"));
+        // Chats from older versions have none: stay, and take this one when used.
+        app.select(2);
+        assert_eq!((app.cwd.to_str().unwrap(), app.cur().cwd.as_str()), ("/etc", ""));
+        app.input.set_text("hola");
+        app.send();
+        app.stop(app.current);
+        assert_eq!(app.cur().cwd, "/etc");
+        // A folder that is gone is reported, and the current one is used.
+        app.sessions[3].cwd = "/no/existe".into();
+        app.select(3);
+        assert_eq!(app.cwd, PathBuf::from("/etc"));
+        assert!(app.status_text().is_some_and(|(t, err)| err && t.contains("/no/existe")));
+        // Deleting a chat lands in the folder of the next one.
+        let usr = app.sessions.iter().position(|s| s.cwd == "/usr").unwrap();
+        app.sessions.truncate(4);
+        app.sessions.swap(usr, 2);
+        app.delete_session(3);
+        assert_eq!((app.cur().cwd.as_str(), app.cwd.to_str().unwrap()), ("/usr", "/usr"));
+    }
+
+    #[tokio::test]
+    async fn themes() {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut app = app_with_chats(&["uno"]);
+        app.set_group(&app.sessions[1].id.clone(), "Casa");
+        app.theme = 0;
+        draw(&mut term, &mut app);
+        let base = term.backend().buffer().clone();
+
+        // The arrows preview it, Esc goes back, Enter keeps it.
+        app.slash_command("/theme");
+        key(&mut app, KeyCode::Down);
+        assert!(draw(&mut term, &mut app).contains("Catppuccin"));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.theme == 0 && app.state.theme.is_empty() && matches!(app.modal, Modal::None));
+        app.slash_command("/theme");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!((app.theme, app.state.theme.as_str()), (4, "Claro"));
+        // Every color changes, groups included, and none of the old ones is left.
+        draw(&mut term, &mut app);
+        let light = term.backend().buffer().clone();
+        let mut wide = false;
+        for (a, b) in base.content.iter().zip(&light.content) {
+            // The second half of a wide symbol is not drawn.
+            if !wide {
+                assert!(a.bg != b.bg && a.fg != b.fg, "{a:?} {b:?}");
+            }
+            wide = crate::markdown::str_w(a.symbol()) == 2;
+        }
+        // A click saves; a click outside cancels.
+        app.slash_command("/theme");
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::PickTheme(2)));
+        assert_eq!((app.theme, app.state.theme.as_str()), (2, "Gruvbox"));
+        app.slash_command("/theme");
+        key(&mut app, KeyCode::Down);
+        draw(&mut term, &mut app);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 38);
+        assert!(app.theme == 2 && matches!(app.modal, Modal::None));
+        app.slash_command("/theme");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        draw(&mut term, &mut app);
+        app.status = None;
+        draw(&mut term, &mut app);
+        assert_eq!(term.backend().buffer().content[0].bg, base.content[0].bg);
     }
 
     #[test]

@@ -88,7 +88,7 @@ fn restore_terminal(kb: bool) {
     if kb {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, crossterm::style::Print(theme::RESET_CURSOR));
     ratatui::restore();
 }
 

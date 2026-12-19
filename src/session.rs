@@ -29,6 +29,9 @@ pub struct Session {
     /// Name of its group in the sidebar; empty = none. A group exists while a chat uses it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// Folder where the chat works; empty in chats from before 0.7.0.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     #[serde(default)]
@@ -105,6 +108,7 @@ impl Session {
             title: String::new(),
             renamed: false,
             group: String::new(),
+            cwd: String::new(),
             created_at: now,
             updated_at: now,
             provider: provider.into(),

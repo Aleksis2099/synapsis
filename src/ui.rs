@@ -146,9 +146,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Modal::Sudo(_) => draw_sudo(f, app, area),
             Modal::Rename(_) => draw_rename(f, app, area),
             Modal::Resume(_) => draw_resume(f, app, area),
+            Modal::Theme => draw_theme(f, app, area),
             Modal::None => {}
         }
     }
+    apply(f.buffer_mut(), app.theme);
 }
 
 // ── top bar ──────────────────────────────────────────────────────────────────
@@ -365,6 +367,19 @@ fn tool_call_line(r: &mut Rendered, g: &[Span<'static>], name: &str, args: &str,
 fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: bool) -> Rendered {
     let mut r = Rendered::default();
     match m.role {
+        Role::User if m.summary => {
+            let g = gutter(CYAN);
+            let label = if expanded { "▾ Resumen (clic para ocultar)" } else { "▸ Resumen del chat (clic para ver)" };
+            header(&mut r, &g, vec![Span::styled(label, bold(CYAN))], Some(&m.content));
+            r.hit_last(spans_w(&g), str_w(label), Hit::ToggleExpand(idx));
+            if expanded {
+                markdown::render(m.content.trim(), width, &g, fg(FG), &mut r);
+            }
+            let mut l = g.clone();
+            l.push(Span::styled("El modelo recuerda desde aquí. Lo anterior sigue en pantalla.", italic(DIM)));
+            r.push(Line::from(l));
+            r.push(Line::default());
+        }
         Role::User => {
             let g = gutter(BLUE);
             let mut label = vec![Span::styled("Tú", bold(BLUE))];
@@ -1195,6 +1210,28 @@ fn picker_scroll(p: &mut Picker, len: usize, h: usize) {
     p.scroll = p.scroll.min(len.saturating_sub(h));
 }
 
+fn draw_theme(f: &mut Frame, app: &mut App, area: Rect) {
+    let rect = centered(area, 44, THEMES.len() as u16 + 2);
+    app.hits.push((area, Hit::CloseModal));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let hint = Line::from(Span::styled(" ↑↓ ver · Enter guardar · Esc cancelar ", fg(DIM))).right_aligned();
+    let block = modal_block("Tema", BLUE).title_bottom(hint);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    for (i, t) in THEMES.iter().enumerate().take(inner.height as usize) {
+        let r = Rect { y: inner.y + i as u16, height: 1, ..inner };
+        let saved = i == index(&app.state.theme);
+        let line = Line::from(vec![
+            Span::styled(if saved { "  ● " } else { "    " }, fg(GREEN)),
+            Span::styled(t.name, fg(FG)),
+        ]);
+        let bg = if i == app.theme { SEL } else if hovered(app, r) { HOVER } else { PANEL2 };
+        f.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), r);
+        app.hits.push((r, Hit::PickTheme(i)));
+    }
+}
+
 /// Previous chats, to continue one.
 fn draw_resume(f: &mut Frame, app: &mut App, area: Rect) {
     let entries = app.resume_entries();
@@ -1489,9 +1526,9 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("", "Comandos (escribe / para ver el menú)"),
         ("/connect [proveedor]", "Añadir un proveedor o su API key"),
         ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),
-        ("/new /model /chat /agent", "Nuevo chat, modelo, modo"),
-        ("/plan /auto /rename <nombre>", "Modo del agente, renombrar el chat"),
-        ("/clear /cd <dir> /quit", "Limpiar, carpeta, salir"),
+        ("/retry", "Repetir la última respuesta"),
+        ("/compact", "Resumir un chat largo para que el modelo no olvide"),
+        ("/theme", "Cambiar los colores"),
     ];
     let rect = centered(area, 76, rows.len() as u16 + 4);
     app.hits.push((area, Hit::CloseModal));

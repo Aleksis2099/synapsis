@@ -81,6 +81,9 @@ pub struct Message {
     /// Images sent with a user message: paths of the stored copies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// Made by `/compact`: stands for everything before it, which is no longer sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
 }
 
 impl Message {
@@ -104,6 +107,7 @@ impl Message {
             files: Vec::new(),
             files_body: None,
             images: Vec::new(),
+            summary: false,
         }
     }
     pub fn shell(command: &str, output: String, exit_code: Option<i32>) -> Self {
@@ -239,11 +243,46 @@ impl Client {
     }
 }
 
+/// The part of a chat the model still sees: from the last summary on.
+pub fn live(msgs: &[Message]) -> &[Message] {
+    &msgs[msgs.iter().rposition(|m| m.summary).unwrap_or(0)..]
+}
+
+/// Middle of a long text left out; what matters tends to be at both ends.
+fn clip(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max / 2).collect();
+    let tail: String = s.chars().skip(n - max / 2).collect();
+    format!("{head}\n[… {} characters omitted …]\n{tail}", n - max / 2 * 2)
+}
+
+/// The conversation as plain text, to ask for a summary of it. Text works for
+/// every API, with or without tools, and lets long outputs be cut.
+pub fn transcript(msgs: &[Message], max: usize) -> String {
+    let mut out = String::new();
+    for m in prepare_history(msgs) {
+        let (who, limit) = match m.role {
+            Role::Assistant => ("ASSISTANT", 8_000),
+            Role::Tool => ("TOOL RESULT", 1_500),
+            _ => ("USER", 8_000),
+        };
+        out.push_str(&format!("## {who}\n{}\n", clip(m.content.trim(), limit)));
+        for c in &m.tool_calls {
+            out.push_str(&format!("[called {} {}]\n", c.name, clip(&c.arguments, 1_000)));
+        }
+        out.push('\n');
+    }
+    clip(&out, max)
+}
+
 /// Turn a stored conversation into something every API accepts: drop UI notices
 /// and empty turns, drop orphan tool results, and answer tool calls that never got
 /// a result (e.g. the user stopped the agent mid-step).
 pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
-    let items: Vec<&Message> = msgs.iter().filter(|m| m.role != Role::Notice).collect();
+    let items: Vec<&Message> = live(msgs).iter().filter(|m| m.role != Role::Notice).collect();
     let mut out = Vec::with_capacity(items.len());
     let mut i = 0;
     while i < items.len() {
@@ -274,6 +313,10 @@ pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
             Role::Assistant if m.content.trim().is_empty() => {}
             Role::Tool => {}
             Role::Shell => out.push(Message::user(m.shell_as_context())),
+            Role::User if m.summary => out.push(Message::user(format!(
+                "[Summary of the conversation so far; the earlier messages are no longer visible to you]\n{}",
+                m.content
+            ))),
             Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() || m.plan.is_some() => {
                 let mut text = String::new();
                 if let Some(on) = m.plan {
@@ -348,6 +391,21 @@ pub fn new_call_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_for_the_summary() {
+        let call = ToolCall { id: "1".into(), name: "bash".into(), arguments: r#"{"command":"ls"}"#.into() };
+        let mut a = Message::new(Role::Assistant, "Miro");
+        a.tool_calls = vec![call.clone()];
+        let long = format!("INICIO{}FINAL", "ñ".repeat(50_000));
+        let msgs = [Message::user("hola"), a, Message::tool_result(&call, long, false), Message::notice("aviso", false)];
+        let t = transcript(&msgs, usize::MAX);
+        for want in ["## USER\nhola", "Miro", r#"[called bash {"command":"ls"}]"#, "INICIO", "FINAL", "omitted"] {
+            assert!(t.contains(want), "{want}");
+        }
+        assert!(!t.contains("aviso") && t.chars().count() < 2_000);
+        assert!(transcript(&msgs, 100).chars().count() < 160);
+    }
 
     #[test]
     fn images_in_each_protocol() {

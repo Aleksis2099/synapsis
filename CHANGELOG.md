@@ -2,6 +2,11 @@
 
 ## 0.7.0 — 2026-12-19
 
+- Temas con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro. Se ven al moverse por la lista.
+- Cada chat recuerda su carpeta de trabajo y vuelve a ella al abrirlo. Los chats anteriores toman la
+  carpeta actual la próxima vez que se usen.
+- `/compact` resume un chat largo: el modelo sigue desde el resumen y en pantalla no se borra nada.
+- `/retry` repite la última respuesta, también con otro modelo.
 - `/web` puede leer páginas que necesitan JavaScript con un programa externo opcional, como Obscura:
   `fetch_command` en la sección `[web]` de `config.toml`. Instrucciones en el README.
 - Si de una página casi no se pudo leer texto, se avisa al modelo para que no invente su contenido.

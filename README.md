@@ -49,6 +49,9 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **Skills**: instrucciones reutilizables (`/nombre petición`) que solo se cargan cuando las usas.
 - **Varios chats a la vez**, guardados en disco. `Ctrl+R` o `syn -r` continúa uno anterior, y puedes
   organizarlos en **grupos** con nombre y color (`F3`).
+- **Cada chat recuerda su carpeta**, así el agente siempre trabaja en el proyecto correcto.
+- **`/compact`** resume los chats largos y **`/retry`** repite la última respuesta.
+- **Temas** con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro.
 - **Claves de API** guardadas solo en tu equipo, con permisos 600.
 - **`syn update`** actualiza a la última versión.
 
@@ -182,7 +185,14 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/group`, `/web`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+
+## Chats largos y respuestas repetidas
+
+- **`/compact`** pide al modelo un resumen y, desde ahí, solo le envía ese resumen y lo que sigue. Lo
+  anterior se queda en pantalla. Un resumen pierde detalles: si necesitas algo exacto, repítelo.
+- **`/retry`** borra la última respuesta y la pide de nuevo. Puedes cambiar antes de modelo con
+  `Ctrl+P`. En modo agente, lo que ya cambió en tus archivos no se deshace.
 
 ## Grupos de chats
 

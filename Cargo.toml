@@ -1,7 +1,7 @@
 [package]
 name = "synapsis"
 description = "Chat y agentes de IA en la terminal (TUI), con modelos locales o en la nube"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"

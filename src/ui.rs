@@ -219,6 +219,19 @@ fn when(s: &Session) -> String {
     s.updated_at.format(if today { "%H:%M" } else { "%d/%m" }).to_string()
 }
 
+/// Icon of a chat that needs attention, with its urgency (0 is the most urgent).
+fn chat_alert(s: &Session, spinner: usize) -> Option<(u8, String, Style)> {
+    if s.rt.approval.is_some() {
+        Some((0, "⚠".into(), bold(ORANGE)))
+    } else if s.busy() {
+        Some((1, SPINNER[spinner % SPINNER.len()].into(), fg(YELLOW)))
+    } else if s.rt.unread {
+        Some((2, "●".into(), fg(GREEN)))
+    } else {
+        None
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::new()
         .borders(Borders::RIGHT)
@@ -248,7 +261,10 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.sidebar_rows();
     let height = |r: &[Row]| r.iter().map(Row::height).sum::<u16>();
     if std::mem::take(&mut app.sidebar_reveal)
-        && let Some(pos) = rows.iter().position(|r| *r == Row::Chat(app.current))
+        && let Some(pos) = rows
+            .iter()
+            .position(|r| *r == Row::Chat(app.current))
+            .or_else(|| rows.iter().position(|r| matches!(r, Row::Group(g) if *g == app.cur().group)))
     {
         // Show the title of the group too when the chat is its first one.
         let top = if pos > 0 && matches!(rows[pos - 1], Row::Group(_)) { pos - 1 } else { pos };
@@ -271,14 +287,48 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         let i = match row {
             Row::Chat(i) => *i,
             Row::Group(g) => {
-                let (name, color) = if g.is_empty() { ("Sin grupo", DIM) } else { (g.as_str(), app.group_color(g)) };
-                let bg = if !g.is_empty() && hovered(app, r) { HOVER } else { PANEL };
-                let line = Line::from(Span::styled(trunc(&format!(" ● {name}"), w), bold(color)));
-                f.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), r);
-                if !g.is_empty() {
-                    hits.push((r, Hit::RenameGroup(g.clone())));
-                    hits.push((Rect { width: r.width.min(3), ..r }, Hit::GroupColor(g.clone())));
+                if g.is_empty() {
+                    // Chats without a group: a line sets them apart.
+                    let line = format!(" {}", "─".repeat(w.saturating_sub(2)));
+                    f.render_widget(Paragraph::new(Span::styled(line, fg(BORDER))), r);
+                    continue;
                 }
+                let folded = app.state.folded.contains(g);
+                let hov = hovered(app, r);
+                let color = app.group_color(g);
+                let mut tail = Vec::new();
+                if folded {
+                    let chats: Vec<_> = app.sessions.iter().filter(|s| s.group == *g).collect();
+                    tail.push(Span::styled(format!(" ({})", chats.len()), fg(DIM)));
+                    // What its hidden chats need, the most urgent first.
+                    let alert = chats.iter().filter_map(|s| chat_alert(s, app.spinner)).min_by_key(|a| a.0);
+                    if let Some((_, icon, st)) = alert {
+                        tail.push(Span::styled(format!(" {icon}"), st));
+                    }
+                }
+                let room = w.saturating_sub(5 + spans_w(&tail) + if hov { 4 } else { 0 });
+                let mut l = vec![
+                    Span::styled(if folded { " ▸ " } else { " ▾ " }, fg(DIM)),
+                    Span::styled("● ", fg(color)),
+                    Span::styled(trunc(g, room), bold(color)),
+                ];
+                l.extend(tail);
+                hits.push((r, Hit::FoldGroup(g.clone())));
+                hits.push((Rect { x: r.x + 3, width: 2, ..r }.intersection(r), Hit::GroupColor(g.clone())));
+                let used = spans_w(&l);
+                if hov && w >= used + 3 {
+                    l.push(Span::raw(" ".repeat(w - used - 2)));
+                    l.push(Span::styled("✎", fg(CYAN)));
+                    hits.push((Rect { x: r.right() - 3, width: 3, ..r }, Hit::RenameGroup(g.clone())));
+                }
+                let bg = if folded && app.cur().group == *g {
+                    SEL
+                } else if hov {
+                    HOVER
+                } else {
+                    PANEL
+                };
+                f.render_widget(Paragraph::new(Line::from(l)).style(Style::default().bg(bg)), r);
                 continue;
             }
         };
@@ -286,12 +336,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         let selected = i == app.current;
         let hov = hovered(app, r);
         let bg = if selected { SEL } else if hov { HOVER } else { PANEL };
-        let (icon, icon_st) = if s.rt.approval.is_some() {
-            ("⚠".to_string(), bold(ORANGE))
-        } else if s.busy() {
-            (SPINNER[app.spinner % SPINNER.len()].to_string(), fg(YELLOW))
-        } else if s.rt.unread {
-            ("●".to_string(), fg(GREEN))
+        let (icon, icon_st) = if let Some((_, icon, st)) = chat_alert(s, app.spinner) {
+            (icon, st)
         } else if s.mode == Mode::Agent {
             ("◇".to_string(), fg(PURPLE))
         } else {
@@ -1519,7 +1565,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("Ctrl+Q", "Salir"),
         ("", "Ratón"),
         ("clic", "Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir"),
-        ("título de un grupo", "● cambia el color · el nombre, renombrar"),
+        ("título de un grupo", "Plegar o desplegar · ● cambia el color · ✎ renombrar"),
         ("arrastrar borde", "Cambiar el ancho del panel lateral"),
         ("arrastrar sobre texto", "Seleccionar y copiar al soltar"),
         ("soltar archivos", "Imágenes se adjuntan · otros se etiquetan con @"),

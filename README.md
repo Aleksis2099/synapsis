@@ -18,12 +18,12 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
  ☰  ◆ synapsis        │  Chat   Agente  │  ollama › gemma4:e4b ▾             ? Preguntar ⇥   ? ayuda
  ＋  Nuevo chat        │ ┃ Tú  ⧉ copiar
  CHATS (3)            │ ┃ Arregla el bug en main.rs por favor
- ● Trabajo            │
+ ▾ ● Trabajo          │
  ◇ Arregla el bu… ✎ ✕ │ ┃ ◆ gemma4:e4b  ⧉ copiar
    20:09 · agente     │ ┃ ▸ Pensamiento · 2 líneas (clic para ver)
  ◇ Script de copia…   │ ┃ Voy a revisar el archivo.
    19:37 · agente     │ ┃ ⚙ read_file src/main.rs
- ● Sin grupo          │ ┃   ↳      1    fn main() {
+ ──────────────────── │ ┃   ↳      1    fn main() {
  ○ Resumen del art…   │ ┃ ▍ Listo
    19:52 · chat       │ ┃ El problema era un unwrap():
                       │ ┃ ╭─ rust ⧉ copiar
@@ -197,10 +197,12 @@ Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/
 ## Grupos de chats
 
 Con `F3` o `/group nombre` pones el chat en un grupo. El panel lateral muestra cada grupo como una
-sección con su color, y los chats sin grupo al final.
+sección con su color. Los chats sin grupo van al final, debajo de una línea.
 
-- Clic en el `●` del grupo: cambia el color. Clic en su nombre: renombrarlo.
-- Con el nombre vacío, el chat sale del grupo (`F3`) o el grupo se deshace (clic en el título). Los chats no se borran.
+- Clic en el título del grupo: lo pliega o lo despliega. Plegado ocupa una línea, dice cuántos chats
+  tiene y avisa si alguno espera permiso (`⚠`), está trabajando o tiene una respuesta nueva (`●`).
+- Clic en el `●` del grupo: cambia el color. Clic en `✎` (aparece al pasar el ratón): renombrarlo.
+- Con el nombre vacío, el chat sale del grupo (`F3`) o el grupo se deshace (`✎`). Los chats no se borran.
 - Un grupo existe mientras tenga algún chat.
 
 ## Ratón y copiar

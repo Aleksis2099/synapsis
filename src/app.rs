@@ -38,6 +38,7 @@ pub enum Hit {
     /// Group chosen in the group dialog.
     PickGroup(String),
     RenameGroup(String),
+    FoldGroup(String),
     GroupColor(String),
     ResumeEntry(usize),
     PickTheme(usize),
@@ -675,8 +676,13 @@ impl App {
 
     /// Chat above or below the current one, as the sidebar shows them.
     fn select_step(&mut self, delta: i32) {
-        let chats: Vec<usize> =
-            self.sidebar_rows().into_iter().filter_map(|r| if let Row::Chat(i) = r { Some(i) } else { None }).collect();
+        // The current chat counts even if its group is folded, to move from there.
+        let chats: Vec<usize> = self
+            .rows(false)
+            .into_iter()
+            .filter_map(|r| if let Row::Chat(i) = r { Some(i) } else { None })
+            .filter(|&i| i == self.current || !self.state.folded.contains(&self.sessions[i].group))
+            .collect();
         let pos = chats.iter().position(|&i| i == self.current).unwrap_or(0) as i32;
         self.select(chats[(pos + delta).clamp(0, chats.len() as i32 - 1) as usize]);
     }
@@ -692,14 +698,22 @@ impl App {
     }
 
     pub fn sidebar_rows(&self) -> Vec<Row> {
+        self.rows(true)
+    }
+
+    /// Groups with their chats, then the chats without a group. `fold`: skip
+    /// the chats of folded groups.
+    fn rows(&self, fold: bool) -> Vec<Row> {
         let groups = self.groups();
         let mut rows = Vec::new();
         for g in groups.iter().cloned().chain([String::new()]) {
             let chats: Vec<Row> = (0..self.sessions.len()).filter(|&i| self.sessions[i].group == g).map(Row::Chat).collect();
             if !groups.is_empty() && !chats.is_empty() {
-                rows.push(Row::Group(g));
+                rows.push(Row::Group(g.clone()));
             }
-            rows.extend(chats);
+            if !(fold && self.state.folded.contains(&g)) {
+                rows.extend(chats);
+            }
         }
         rows
     }
@@ -711,6 +725,7 @@ impl App {
     /// Give a color to new groups and forget the ones that no chat uses.
     fn sync_group_colors(&mut self) {
         let groups = self.groups();
+        self.state.folded.retain(|g| groups.contains(g));
         let before = self.state.group_colors.clone();
         let colors = &mut self.state.group_colors;
         colors.retain(|g, _| groups.contains(g));
@@ -722,6 +737,13 @@ impl App {
         if *colors != before {
             self.state.save();
         }
+    }
+
+    fn fold_group(&mut self, group: &str) {
+        if !self.state.folded.remove(group) {
+            self.state.folded.insert(group.into());
+        }
+        self.state.save();
     }
 
     fn cycle_group_color(&mut self, group: &str) {
@@ -763,6 +785,9 @@ impl App {
         }
         if let Some(c) = self.state.group_colors.remove(old) {
             self.state.group_colors.entry(name.clone()).or_insert(c);
+        }
+        if self.state.folded.remove(old) && !self.groups().contains(&name) {
+            self.state.folded.insert(name.clone());
         }
         for s in self.sessions.iter_mut().filter(|s| s.group == old) {
             s.group = name.clone();
@@ -2282,6 +2307,7 @@ impl App {
             Hit::RenameSession(i) => self.open_rename(i),
             Hit::RenameSubmit => self.rename_submit(),
             Hit::RenameGroup(g) => self.open_name_dialog(RenameTarget::Group(g.clone()), &g),
+            Hit::FoldGroup(g) => self.fold_group(&g),
             Hit::GroupColor(g) => self.cycle_group_color(&g),
             Hit::PickGroup(g) => {
                 if let Modal::Rename(Rename { target: RenameTarget::ChatGroup(id), .. }) =
@@ -2690,7 +2716,6 @@ mod tests {
         let mut app = app_with_chats(&["uno", "dos", "tres"]);
         let chats = |rows: Vec<Row>| rows.into_iter().filter(|r| matches!(r, Row::Chat(_))).collect::<Vec<_>>();
         assert_eq!(app.sidebar_rows(), [Row::Chat(0), Row::Chat(1), Row::Chat(2), Row::Chat(3)]);
-        assert!(!draw(&mut term, &mut app).contains("Sin grupo"));
 
         // F3 types a new group; its name is tidied.
         app.select(2);
@@ -2716,7 +2741,7 @@ mod tests {
         ];
         assert_eq!(app.sidebar_rows(), rows);
         let screen = draw(&mut term, &mut app);
-        assert!(screen.contains("● Casa") && screen.contains("● Trabajo fijo") && screen.contains("● Sin grupo"));
+        assert!(screen.contains("● Casa") && screen.contains("● Trabajo fijo") && !screen.contains("Sin grupo"));
 
         // Alt+arrows follow what is on screen.
         let mut seen = vec![app.current];
@@ -2751,9 +2776,8 @@ mod tests {
         assert_eq!(app.sessions.len(), 5);
 
         // Rename from the title keeps the color; also when only the capitals change.
-        draw(&mut term, &mut app);
-        let r = app.hits.iter().find(|(_, h)| matches!(h, Hit::RenameGroup(g) if g == "Casa")).unwrap().0;
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x + 5, r.y);
+        hover_group(&mut term, &mut app, "Casa");
+        click(&mut app, |h| matches!(h, Hit::RenameGroup(g) if g == "Casa"));
         assert!(matches!(&app.modal, Modal::Rename(r) if r.target == RenameTarget::Group("Casa".into())));
         ctrl(&mut app, 'u');
         typ(&mut app, "CASA");
@@ -2772,6 +2796,65 @@ mod tests {
         assert_eq!(app.cur().group.chars().count(), MAX_GROUP);
         app.delete_session(app.current);
         assert!(app.state.group_colors.is_empty());
+    }
+
+    /// Put the pointer on the title of a group, which shows its ✎.
+    fn hover_group(term: &mut Terminal<TestBackend>, app: &mut App, group: &str) {
+        draw(term, app);
+        let r = app.hits.iter().find(|(_, h)| matches!(h, Hit::FoldGroup(g) if g == group)).unwrap().0;
+        mouse(app, MouseEventKind::Moved, r.x + 8, r.y);
+        assert!(draw(term, app).contains('✎'));
+    }
+
+    #[tokio::test]
+    async fn fold_groups() {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut app = app_with_chats(&["uno", "dos", "tres", "cuatro"]);
+        for (i, g) in [(1, "Casa"), (2, "Casa"), (3, "Trabajo")] {
+            let id = app.sessions[i].id.clone();
+            app.set_group(&id, g);
+        }
+        let shown = |app: &App| {
+            let chat = |r| if let Row::Chat(i) = r { Some(i) } else { None };
+            app.sidebar_rows().into_iter().filter_map(chat).collect::<Vec<_>>()
+        };
+        app.select(3);
+        assert!(draw(&mut term, &mut app).contains("▾ ● Casa"));
+        click(&mut app, |h| matches!(h, Hit::FoldGroup(g) if g == "Casa"));
+        assert_eq!(shown(&app), [3, 0, 4]);
+        assert!(draw(&mut term, &mut app).contains("▸ ● Casa (2)"));
+        // A hidden chat that has news shows it on the title.
+        app.sessions[1].rt.unread = true;
+        assert!(draw(&mut term, &mut app).contains("▸ ● Casa (2) ●"));
+
+        // Alt+arrows skip hidden chats, and leave from the current one even if it is hidden.
+        let step = |app: &mut App, k| {
+            app.on_event(Event::Key(KeyEvent::new(k, KeyModifiers::ALT)));
+            app.current
+        };
+        assert_eq!(step(&mut app, KeyCode::Up), 3);
+        app.select(2);
+        assert_eq!(shown(&app), [3, 0, 4]);
+        assert_eq!(step(&mut app, KeyCode::Down), 3);
+
+        // A renamed group stays folded; a group that is gone is forgotten.
+        hover_group(&mut term, &mut app, "Casa");
+        app.rename_group("Casa", "Hogar");
+        assert!(app.state.folded.iter().eq(["Hogar"]));
+        app.fold_group("Hogar");
+        assert_eq!(shown(&app), [1, 2, 3, 0, 4]);
+        app.fold_group("Hogar");
+        app.rename_group("Hogar", "");
+        assert!(app.state.folded.is_empty());
+        assert_eq!(shown(&app).len(), 5);
+
+        // With every group folded and narrow panels it still draws.
+        app.fold_group("Trabajo");
+        app.select(3);
+        for w in [40, 60, 100] {
+            let mut term = Terminal::new(TestBackend::new(w, 9)).unwrap();
+            draw(&mut term, &mut app);
+        }
     }
 
     #[tokio::test]

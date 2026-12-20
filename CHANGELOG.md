@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.7.1 — 2026-12-19
+
+- Los grupos se pliegan y despliegan con un clic en su título, y así se quedan al volver a abrir.
+  Plegado, el título dice cuántos chats tiene y avisa si alguno necesita atención.
+- Para renombrar un grupo, ahora es el botón `✎` de su título.
+- Los chats sin grupo ya no llevan el título «Sin grupo»: los separa una línea.
+
 ## 0.7.0 — 2026-12-19
 
 - Temas con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro. Se ven al moverse por la lista.

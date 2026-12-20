@@ -3033,22 +3033,22 @@ mod tests {
         // A new chat starts where you are, and keeps its own folder after that.
         app.new_session();
         assert_eq!(app.cur().cwd, "/usr");
-        app.change_dir("/etc");
+        app.change_dir("/usr/bin");
         app.select(1);
         assert_eq!((app.cwd.to_str().unwrap(), app.cur().title.as_str()), ("/usr", "en usr"));
         app.select(0);
-        assert_eq!(app.cwd, PathBuf::from("/etc"));
+        assert_eq!(app.cwd, PathBuf::from("/usr/bin"));
         // Chats from older versions have none: stay, and take this one when used.
         app.select(2);
-        assert_eq!((app.cwd.to_str().unwrap(), app.cur().cwd.as_str()), ("/etc", ""));
+        assert_eq!((app.cwd.to_str().unwrap(), app.cur().cwd.as_str()), ("/usr/bin", ""));
         app.input.set_text("hola");
         app.send();
         app.stop(app.current);
-        assert_eq!(app.cur().cwd, "/etc");
+        assert_eq!(app.cur().cwd, "/usr/bin");
         // A folder that is gone is reported, and the current one is used.
         app.sessions[3].cwd = "/no/existe".into();
         app.select(3);
-        assert_eq!(app.cwd, PathBuf::from("/etc"));
+        assert_eq!(app.cwd, PathBuf::from("/usr/bin"));
         assert!(app.status_text().is_some_and(|(t, err)| err && t.contains("/no/existe")));
         // Deleting a chat lands in the folder of the next one.
         let usr = app.sessions.iter().position(|s| s.cwd == "/usr").unwrap();

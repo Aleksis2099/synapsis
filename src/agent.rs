@@ -390,9 +390,12 @@ mod tests {
             loop {
                 tokio::select! {
                     r = &mut run => return (r.is_ok(), asked),
-                    Some(AppEvent::Run { ev: RunEvent::NeedApproval { reply, .. }, .. }) = rx.recv() => {
-                        asked = true;
-                        let _ = reply.send(Approval::Deny);
+                    // Any event: a pattern that doesn't match would stop listening.
+                    Some(ev) = rx.recv() => {
+                        if let AppEvent::Run { ev: RunEvent::NeedApproval { reply, .. }, .. } = ev {
+                            asked = true;
+                            let _ = reply.send(Approval::Deny);
+                        }
                     }
                 }
             }

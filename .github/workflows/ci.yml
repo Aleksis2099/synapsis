@@ -18,11 +18,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test --locked
-      - if: runner.os == 'macOS'
-        run: cargo test --locked macos_clipboard -- --ignored
+      - run: cargo test --locked 2>&1 | tee -a test.log
+      - if: runner.os == 'macOS' && !cancelled()
+        run: cargo test --locked macos_clipboard -- --ignored 2>&1 | tee -a test.log
+      # Shown on the page of the run, without opening the log.
+      - if: failure()
+        run: grep -A3 -E "^error|panicked at" test.log | head -40 | sed 's/^/::error::/'
 
   build:
     strategy:

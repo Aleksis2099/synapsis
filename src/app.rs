@@ -3210,6 +3210,22 @@ mod tests {
         }
     }
 
+    /// Ollama with one model, for any number of requests.
+    async fn fake_ollama() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = server.accept().await {
+                let _ = s.read(&mut [0; 4096]).await;
+                let body = r#"{"models":[{"name":"m:1b"}]}"#;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all((head + body).as_bytes()).await;
+            }
+        });
+        url
+    }
+
     #[tokio::test]
     async fn connect_wizard() {
         use crate::connect::Step;
@@ -3257,7 +3273,8 @@ mod tests {
         typ(&mut app, "casa");
         key(&mut app, KeyCode::Enter);
         app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
-        app.on_event(Event::Paste("http://localhost:11434\n".into()));
+        let ollama = fake_ollama().await;
+        app.on_event(Event::Paste(format!("{ollama}\n")));
         let screen = draw(&mut term, &mut app);
         println!("{screen}");
         click(&mut app, |h| matches!(h, Hit::ConnectNext));
@@ -3269,7 +3286,7 @@ mod tests {
         // Saved to config.toml, comments kept, usable right away.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Configuración de synapsis"));
-        assert!(text.contains("name = \"casa\"") && text.contains("http://localhost:11434"));
+        assert!(text.contains("name = \"casa\"") && text.contains(&ollama));
         assert!(Config::load(Some(path.clone())).unwrap().provider("casa").is_some());
         assert!(!app.models_for("casa").is_empty());
         key(&mut app, KeyCode::Enter);

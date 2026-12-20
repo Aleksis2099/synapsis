@@ -240,19 +240,37 @@ base_url = "https://api.mistral.ai/v1"
 api_key_env = "MISTRAL_API_KEY"
 "#;
 
+/// `~/.config` or `~/.local/share`. On macOS too, where `dirs` answers with
+/// `~/Library/Application Support`: the same paths everywhere, as in the docs.
+fn base_dir(var: &str, linux: Option<PathBuf>, in_home: &str) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return linux;
+    }
+    let set = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+    set.or_else(|| Some(dirs::home_dir()?.join(in_home)))
+}
+
+fn config_base() -> Option<PathBuf> {
+    base_dir("XDG_CONFIG_HOME", dirs::config_dir(), ".config")
+}
+
+fn data_base() -> Option<PathBuf> {
+    base_dir("XDG_DATA_HOME", dirs::data_dir(), ".local/share")
+}
+
 pub fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
+    config_base().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
 }
 
 pub fn data_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
+    data_base().unwrap_or_else(|| PathBuf::from(".")).join("synapsis")
 }
 
 /// The program used to be called aitui: move its folders over once.
 pub fn migrate_from_aitui() {
     let pairs = [
-        (dirs::config_dir(), "aitui", "synapsis"),
-        (dirs::data_dir(), "aitui", "synapsis"),
+        (config_base(), "aitui", "synapsis"),
+        (data_base(), "aitui", "synapsis"),
     ];
     for (base, old, new) in pairs {
         let Some(base) = base else { continue };

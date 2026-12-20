@@ -9,8 +9,8 @@ OpenAI, Anthropic, OpenRouter, Gemini, Groq y cualquier API compatible con OpenA
 como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que elijas.
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
-![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
-![Linux](https://img.shields.io/badge/plataforma-Linux-lightgrey.svg)
+![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
+![Linux, macOS y WSL](https://img.shields.io/badge/plataforma-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL-lightgrey.svg)
 
 </div>
 
@@ -57,13 +57,34 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 
 ## Instalación
 
-### Con el instalador (recomendado)
+### Linux y macOS
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh | bash
 ```
 
-O, si prefieres ver el código antes:
+Descarga el programa ya compilado, deja el comando **`syn`** en `~/.local/bin` y te avisa si esa
+carpeta no está en tu `PATH`. No necesita `sudo` ni Rust. Hay programa para Linux x86_64, Mac con
+chip Apple y Mac Intel; en otros equipos, como Linux ARM, el instalador lo compila.
+
+En macOS está **en pruebas**: si algo falla, cuéntalo en
+[Issues](https://github.com/Aleksis2099/synapsis/issues). Dos detalles:
+
+- Las versiones antiguas de la app Terminal no muestran bien los colores. Usa iTerm2 o Ghostty.
+- Para `Alt+↑ / Alt+↓`, activa en tu terminal la tecla Option como Meta (o Alt).
+
+### Windows
+
+synapsis funciona dentro de WSL, el Linux que ofrece Microsoft:
+
+1. Abre PowerShell como administrador, ejecuta `wsl --install` y reinicia.
+2. Abre **Ubuntu** desde el menú Inicio y crea tu usuario.
+3. Pega ahí el mismo comando `curl` de arriba y después ejecuta `syn`.
+
+Tus archivos de Windows están en `/mnt/c/Users/<tu usuario>`. Copiar texto funciona en Windows
+Terminal; pegar imágenes puede no funcionar.
+
+### Desde el código
 
 ```sh
 git clone https://github.com/Aleksis2099/synapsis.git
@@ -71,15 +92,11 @@ cd synapsis
 ./install.sh
 ```
 
-El instalador:
+Dentro de una copia del repositorio, el instalador la compila. Comprueba `git`, un compilador de C y
+Rust (1.89 o más); si falta algo, te dice cómo instalarlo y pregunta antes de usar `sudo`. También
+sirve `cargo install --path .`, que deja `syn` en `~/.cargo/bin`.
 
-1. Comprueba `git`, un compilador de C y `curl`. Si faltan, te dice cómo instalarlos y pregunta
-   antes de usar `sudo`.
-2. Comprueba Rust (1.85 o más). Si no lo tienes, ofrece instalarlo con [rustup](https://rustup.rs)
-   en tu usuario.
-3. Descarga el código en `~/.local/src/synapsis`, lo compila y deja el comando **`syn`** en
-   `~/.local/bin`.
-4. Te avisa si `~/.local/bin` no está en tu `PATH`.
+### Opciones del instalador
 
 | Opción | Qué hace |
 |---|---|
@@ -88,30 +105,24 @@ El instalador:
 | `./install.sh --uninstall` | Quita el programa y conserva tus chats y configuración |
 | `./install.sh --purge` | Quita el programa y borra también configuración, claves y chats |
 
+Sin descargar el repositorio: `curl -fsSL …/install.sh | bash -s -- --searxng`, con la dirección de arriba.
+
 ### Actualizar
 
 ```sh
 syn update
 ```
 
-Si hay una versión nueva en GitHub, la descarga, la compila y reemplaza `syn`. Tus chats y tu
+Si hay una versión nueva en GitHub, la descarga y reemplaza `syn`. Tus chats y tu
 configuración no se tocan. synapsis nunca se actualiza solo.
 
 Con una versión anterior a la 0.6.0, que no tiene `syn update`, repite el comando `curl` de arriba.
 Si trabajas en tu propia copia del repositorio: `git pull && ./install.sh`.
 
-### A mano
-
-```sh
-git clone https://github.com/Aleksis2099/synapsis.git
-cd synapsis
-cargo install --path .     # deja `syn` en ~/.cargo/bin
-```
-
 ### Opcional
 
 - **Ollama** para modelos locales: <https://ollama.com/download>
-- **wl-clipboard** (Wayland) o **xclip** (X11) para copiar y pegar imágenes.
+- En Linux, **wl-clipboard** (Wayland) o **xclip** (X11) para copiar y pegar imágenes.
 - **SearXNG** para `/web`: `./install.sh --searxng`.
 
 ## Primeros pasos
@@ -247,7 +258,8 @@ página como texto). Sin `/web` no se envía nada extra. El contenido web se mar
 y `web_fetch` no abre direcciones de tu equipo ni de tu red local.
 
 Necesita SearXNG. `./install.sh --searxng` lo instala en tu usuario, sin Docker ni sudo, como un
-servicio de systemd de usuario que solo escucha en `127.0.0.1:8888`. No arranca con el sistema:
+servicio de systemd de usuario que solo escucha en `127.0.0.1:8888`. En macOS no hay systemd: el
+instalador te da la línea `start_command` para `config.toml`. No arranca con el sistema:
 synapsis lo enciende cuando usas `/web`. Si ya tienes otra instancia, cámbiala en `config.toml`:
 
 ```toml
@@ -357,6 +369,9 @@ src/
   session.rs   chats                      config.rs    configuración
   llm/         openai.rs, anthropic.rs, ollama.rs, sse.rs
 ```
+
+Al subir una etiqueta `vX.Y.Z`, GitHub prueba el código en Linux y macOS, lo compila y publica los
+programas que descarga el instalador (`.github/workflows/ci.yml`).
 
 Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md).
 

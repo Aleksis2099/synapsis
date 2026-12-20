@@ -1,9 +1,9 @@
 [package]
 name = "synapsis"
 description = "Chat y agentes de IA en la terminal (TUI), con modelos locales o en la nube"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Aleksis2099/synapsis"
 readme = "README.md"

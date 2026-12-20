@@ -7,28 +7,31 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 
-const RAW: &str = "https://raw.githubusercontent.com/Aleksis2099/synapsis/main";
+const INSTALLER: &str = "https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh";
+/// Redirects to `…/releases/tag/vX.Y.Z`. The Cargo.toml in `main` can be ahead
+/// of it: a release takes some minutes to build.
+const LATEST: &str = "https://github.com/Aleksis2099/synapsis/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 pub async fn run() -> Result<()> {
-    let latest = latest_version(&download("Cargo.toml").await?)?;
+    let latest = latest_version(get(LATEST).await?.url().path())?;
     match compare(&latest, CURRENT)? {
         Ordering::Equal => println!("Ya tienes la última versión: synapsis {CURRENT}"),
         Ordering::Less => println!("Tu versión ({CURRENT}) es más nueva que la de GitHub ({latest}). No se cambia nada."),
         Ordering::Greater => {
             println!("Actualizando synapsis {CURRENT} → {latest}\n");
             // Downloaded whole before running it, so a cut connection can't run half a script.
-            install(&download("install.sh").await?).await?;
+            install(&get(INSTALLER).await?.text().await?).await?;
             println!("Novedades: https://github.com/Aleksis2099/synapsis/blob/main/CHANGELOG.md");
         }
     }
     Ok(())
 }
 
-async fn download(file: &str) -> Result<String> {
+async fn get(url: &str) -> Result<reqwest::Response> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-    let get = async { http.get(format!("{RAW}/{file}")).send().await?.error_for_status()?.text().await };
-    get.await.with_context(|| format!("no se pudo descargar {file} de GitHub"))
+    let get = async { http.get(url).send().await?.error_for_status() };
+    get.await.with_context(|| format!("no se pudo consultar {url}"))
 }
 
 async fn install(script: &str) -> Result<()> {
@@ -52,10 +55,10 @@ async fn install(script: &str) -> Result<()> {
     Ok(sent?)
 }
 
-fn latest_version(manifest: &str) -> Result<String> {
-    let t: toml::Table = manifest.parse().context("Cargo.toml de GitHub no válido")?;
-    let v = t.get("package").and_then(|p| p.get("version")).and_then(|v| v.as_str());
-    Ok(v.context("GitHub no indica la versión")?.to_string())
+/// Version in the path of the latest release.
+fn latest_version(path: &str) -> Result<String> {
+    let (_, v) = path.rsplit_once("/releases/tag/v").context("todavía no hay ninguna versión publicada en GitHub")?;
+    Ok(v.to_string())
 }
 
 fn compare(a: &str, b: &str) -> Result<Ordering> {
@@ -70,8 +73,8 @@ mod tests {
 
     #[test]
     fn versions() {
-        assert_eq!(latest_version(include_str!("../Cargo.toml")).unwrap(), CURRENT);
-        assert!(latest_version("404: Not Found").is_err());
+        assert_eq!(latest_version("/Aleksis2099/synapsis/releases/tag/v0.8.0").unwrap(), "0.8.0");
+        assert!(latest_version("/Aleksis2099/synapsis/releases").is_err());
         assert_eq!(compare("0.10.0", "0.9.3").unwrap(), Ordering::Greater);
         assert_eq!(compare("0.6.0", "0.6.0").unwrap(), Ordering::Equal);
         assert_eq!(compare("0.5.9", "0.6.0").unwrap(), Ordering::Less);

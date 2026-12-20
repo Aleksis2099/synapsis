@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# Instalador de synapsis para Linux.
+# Instalador de synapsis para Linux, macOS y Windows con WSL.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh | bash
 #   # o
 #   git clone https://github.com/Aleksis2099/synapsis.git && cd synapsis && ./install.sh
 #
 # Opciones: --searxng  --uninstall  --purge  --help
-# Todo se instala en tu usuario; no hace falta sudo (salvo para instalar git o
-# el compilador de C con el gestor de paquetes, y siempre preguntando antes).
+# Descarga el programa ya compilado. Lo compila aquí si se ejecuta desde una copia
+# del código o si no hay uno hecho para este equipo. Todo se instala en tu usuario;
+# solo al compilar puede hacer falta sudo para instalar git o el compilador de C,
+# y siempre pregunta antes.
 
 set -euo pipefail
 
 REPO_URL="${SYNAPSIS_REPO:-https://github.com/Aleksis2099/synapsis.git}"
+RELEASES="${SYNAPSIS_RELEASES:-https://github.com/Aleksis2099/synapsis/releases/latest/download}"
 SRC_DIR="${SYNAPSIS_SRC:-$HOME/.local/src/synapsis}"
 PREFIX="${SYNAPSIS_PREFIX:-$HOME/.local}"
 BIN="$PREFIX/bin/syn"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 SEARXNG_DIR="$DATA_DIR/searxng"
-MIN_RUST="1.85"
+MIN_RUST="1.89"
 
 if [ -t 1 ]; then
     B=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' BLU=$'\e[34m' RST=$'\e[0m'
@@ -56,6 +59,35 @@ SYNAPSIS_PREFIX (por defecto $PREFIX, el binario va en \$PREFIX/bin).
 EOF
 }
 
+# ── ready-made program ────────────────────────────────────────────────────────
+
+is_mac() { [ "$(uname -s)" = Darwin ]; }
+
+TMP=""
+trap '[ -z "$TMP" ] || rm -rf "$TMP"' EXIT
+
+# Nothing is replaced unless the new program runs. It is moved from the same
+# folder, so this also works while syn is open.
+download() {
+    local target
+    step "Descargando synapsis"
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64)  target=x86_64-unknown-linux-musl ;;
+        Darwin-arm64)  target=aarch64-apple-darwin ;;
+        Darwin-x86_64) target=x86_64-apple-darwin ;;
+        *) warn "no hay un programa ya compilado para $(uname -sm); se compila aquí"; return 1 ;;
+    esac
+    mkdir -p "$PREFIX/bin"
+    TMP="$(mktemp -d "$PREFIX/bin/.syn.XXXXXX")"
+    if curl -fsSL "$RELEASES/syn-$target.tar.gz" | tar -xzf - -C "$TMP" 2>/dev/null && "$TMP/syn" --version >/dev/null &&
+        mv -f "$TMP/syn" "$BIN"; then
+        ok "instalado: $BIN ($("$BIN" --version))"
+    else
+        warn "no se pudo usar el programa ya compilado; se compila aquí"
+        return 1
+    fi
+}
+
 # ── system packages ───────────────────────────────────────────────────────────
 
 distro_install_cmd() {
@@ -76,6 +108,12 @@ distro_install_cmd() {
 
 check_system_deps() {
     step "Comprobando dependencias"
+    if is_mac; then
+        # There, git and cc exist even when they are not installed.
+        xcode-select -p >/dev/null 2>&1 || die "ejecuta 'xcode-select --install' y, cuando termine, repite la instalación"
+        ok "herramientas de Apple"
+        return
+    fi
     local missing=()
     have git || missing+=(git)
     have cc || have gcc || have clang || missing+=("compilador de C (cc)")
@@ -183,7 +221,7 @@ check_path() {
 
 optional_tools() {
     step "Opcional"
-    if have wl-copy || have xclip; then
+    if is_mac || have wl-copy || have xclip; then
         ok "portapapeles (copiar texto y pegar imágenes)"
     else
         warn "instala wl-clipboard (Wayland) o xclip (X11) para copiar y pegar imágenes"
@@ -205,6 +243,7 @@ optional_tools() {
 install_searxng() {
     step "SearXNG (búsqueda web local para /web)"
     have python3 || have uv || die "SearXNG necesita Python 3 (o uv)"
+    have git || die "SearXNG necesita git"
     if [ -d "$SEARXNG_DIR/src/.git" ]; then
         git -C "$SEARXNG_DIR/src" pull --ff-only --quiet
         ok "código actualizado"
@@ -282,8 +321,8 @@ EOF
         echo "  ${DIM}· encender/apagar: systemctl --user start|stop searxng${RST}"
         echo "  ${DIM}· arrancar al iniciar sesión: systemctl --user enable searxng${RST}"
     else
-        warn "sin systemd: arráncalo a mano y pon ese comando en start_command ([web] en config.toml):"
-        echo "    SEARXNG_SETTINGS_PATH=$settings $py -m searx.webapp"
+        warn "sin systemd: para que synapsis lo encienda, pon esto en [web] de $CONFIG_DIR/synapsis/config.toml"
+        echo "    start_command = \"SEARXNG_SETTINGS_PATH='$settings' nohup '$py' -m searx.webapp >/dev/null 2>&1 &\""
     fi
 }
 
@@ -314,7 +353,11 @@ uninstall() {
     fi
     if [ -d "$SEARXNG_DIR" ]; then
         echo "  ${DIM}· SearXNG sigue instalado; para quitarlo:${RST}"
-        echo "    systemctl --user disable --now searxng; rm -rf $SEARXNG_DIR $CONFIG_DIR/systemd/user/searxng.service"
+        if have systemctl; then
+            echo "    systemctl --user disable --now searxng; rm -rf $SEARXNG_DIR $CONFIG_DIR/systemd/user/searxng.service"
+        else
+            echo "    rm -rf $SEARXNG_DIR"
+        fi
     fi
 }
 
@@ -330,12 +373,12 @@ main() {
         "") ;;
         *) usage; die "opción desconocida: $1" ;;
     esac
-    [ "$(uname -s)" = Linux ] || warn "este instalador está pensado para Linux"
-
-    check_system_deps
-    check_rust
-    get_source
-    build
+    if local_checkout >/dev/null || ! download; then
+        check_system_deps
+        check_rust
+        get_source
+        build
+    fi
     if [ "$searxng" = 1 ]; then install_searxng; fi
     optional_tools
     check_path

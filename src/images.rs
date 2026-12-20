@@ -100,6 +100,7 @@ pub fn placeholder(n: usize) -> String {
 fn run(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new(cmd)
         .args(args)
+        .envs(crate::clipboard::UTF8)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -141,7 +142,41 @@ pub enum Clip {
     Empty,
 }
 
+fn read_clipboard_macos() -> Clip {
+    let script = |s: &str| run("osascript", &["-e", s]).map(|b| String::from_utf8_lossy(&b).trim().to_string());
+    let types = script("clipboard info").unwrap_or_default();
+    // Before images: a file copied in Finder also brings its icon.
+    if types.contains("furl")
+        && let Some(path) = script("POSIX path of (the clipboard as «class furl»)")
+    {
+        return Clip::Text(path);
+    }
+    if types.contains("PNGf")
+        && let Some(bytes) = script("the clipboard as «class PNGf»").and_then(|s| applescript_data(&s))
+        && sniff(&bytes).is_some()
+    {
+        return Clip::Image(bytes);
+    }
+    match run("pbpaste", &[]) {
+        Some(b) if !b.is_empty() => Clip::Text(String::from_utf8_lossy(&b).to_string()),
+        _ => Clip::Empty,
+    }
+}
+
+/// Bytes of a value that AppleScript prints as `«data PNGf89504E47…»`.
+fn applescript_data(s: &str) -> Option<Vec<u8>> {
+    let hex = s.strip_prefix("«data ")?.strip_suffix('»')?.as_bytes().get(4..)?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16);
+    hex.chunks(2).map(|c| Some((digit(c[0])? * 16 + digit(c[1])?) as u8)).collect()
+}
+
 pub fn read_clipboard() -> Clip {
+    if cfg!(target_os = "macos") {
+        return read_clipboard_macos();
+    }
     let (types, get): (Vec<String>, Box<dyn Fn(&str) -> Option<Vec<u8>>>) = if wayland() {
         let types = run("wl-paste", &["--list-types"]).unwrap_or_default();
         (
@@ -305,11 +340,43 @@ mod tests {
         assert_eq!(one("hola mundo"), None);
         assert_eq!(one("c.png y algo más"), None);
         let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(applescript_data("«data PNGf89504E47»").unwrap(), b"\x89PNG");
+        for bad in ["hola", "«data PN»", "«data PNGf895»", "«data PNGfzz»", "«data ñandú»"] {
+            assert_eq!(applescript_data(bad), None);
+        }
     }
 }
 
 #[cfg(test)]
 mod live {
+    /// Replaces the clipboard, so it only runs in CI (there is no other Mac to try it on).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn macos_clipboard() {
+        use super::{Clip, read_clipboard, run};
+        let png = std::env::temp_dir().join("synapsis-clip.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n0000IHDR").unwrap();
+        let set = |what: &str| {
+            let script = format!("set the clipboard to ({what} \"{}\"{})", png.display(), if what == "read" { " as «class PNGf»" } else { "" });
+            assert!(run("osascript", &["-e", &script]).is_some(), "{script}");
+        };
+        set("read");
+        assert!(matches!(read_clipboard(), Clip::Image(b) if b == std::fs::read(&png).unwrap()), "image");
+        set("POSIX file");
+        assert!(matches!(read_clipboard(), Clip::Text(t) if t.ends_with("synapsis-clip.png")), "file");
+        // `copy` itself is replaced in tests: do what it does.
+        let mut child = std::process::Command::new("pbcopy")
+            .envs(crate::clipboard::UTF8)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), "mañana ✓".as_bytes()).unwrap();
+        child.wait().unwrap();
+        assert!(matches!(read_clipboard(), Clip::Text(t) if t == "mañana ✓"), "text");
+    }
+
     /// Needs an image in the clipboard: wl-copy < foto.png
     #[test]
     #[ignore]

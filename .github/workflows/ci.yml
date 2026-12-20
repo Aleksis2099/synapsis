@@ -1,0 +1,73 @@
+# Tests en Linux y Mac con cada cambio. Con una etiqueta vX.Y.Z, además publica
+# los programas que descarga install.sh.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - if: runner.os == 'macOS'
+        run: cargo test --locked macos_clipboard -- --ignored
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: tar -czf syn-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release syn
+      # The Intel one can't be installed on the Arm machine that builds it.
+      - if: matrix.target != 'x86_64-apple-darwin'
+        name: El instalador lo descarga y lo instala
+        run: /bin/bash < install.sh && out/bin/syn --version
+        env:
+          SYNAPSIS_RELEASES: file://${{ github.workspace }}
+          SYNAPSIS_PREFIX: ${{ github.workspace }}/out
+          SYNAPSIS_REPO: /no-compilar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: syn-${{ matrix.target }}
+          path: syn-${{ matrix.target }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: La etiqueta coincide con Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: >
+          gh release create "$GITHUB_REF_NAME" syn-*.tar.gz --verify-tag --title "synapsis ${GITHUB_REF_NAME#v}"
+          --notes "Novedades: https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md"
+        env:
+          GH_TOKEN: ${{ github.token }}

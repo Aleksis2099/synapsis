@@ -1,4 +1,4 @@
-//! Copy to the system clipboard: wl-copy / xclip / xsel, or OSC 52 as a fallback.
+//! Copy to the system clipboard: pbcopy (macOS), wl-copy / xclip / xsel, or OSC 52 as a fallback.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -9,6 +9,9 @@ thread_local! {
     pub static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// pbcopy and pbpaste mangle accents without a UTF-8 locale.
+pub const UTF8: Option<(&str, &str)> = if cfg!(target_os = "macos") { Some(("LC_CTYPE", "UTF-8")) } else { None };
+
 pub fn copy(text: &str) -> &'static str {
     #[cfg(test)]
     {
@@ -16,20 +19,24 @@ pub fn copy(text: &str) -> &'static str {
         return "test";
     }
     #[allow(unreachable_code)]
-    let tools: [(&'static str, &[&str]); 3] = [
+    let tools: [(&'static str, &[&str]); 4] = [
+        ("pbcopy", &[]),
         ("wl-copy", &[]),
         ("xclip", &["-selection", "clipboard"]),
         ("xsel", &["--clipboard", "--input"]),
     ];
     for (cmd, args) in tools {
-        if cmd == "wl-copy" && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            continue;
-        }
-        if cmd != "wl-copy" && std::env::var_os("DISPLAY").is_none() {
+        let usable = match cmd {
+            "pbcopy" => cfg!(target_os = "macos"),
+            "wl-copy" => std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            _ => std::env::var_os("DISPLAY").is_some(),
+        };
+        if !usable {
             continue;
         }
         let Ok(mut child) = Command::new(cmd)
             .args(args)
+            .envs(UTF8)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -52,8 +59,8 @@ pub fn copy(text: &str) -> &'static str {
 
 /// Also set the "primary" selection (paste with the middle mouse button).
 pub fn copy_primary(text: &str) {
-    if cfg!(test) {
-        return;
+    if cfg!(test) || cfg!(target_os = "macos") {
+        return; // macOS has no primary selection
     }
     let (cmd, args): (&str, &[&str]) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         ("wl-copy", &["--primary"])

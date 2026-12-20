@@ -646,11 +646,12 @@ impl App {
     }
 
     fn open_image(&mut self, path: &str) {
+        const OPEN: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         if !std::path::Path::new(path).exists() {
             self.set_status("La imagen ya no existe", true);
             return;
         }
-        let ok = std::process::Command::new("xdg-open")
+        let ok = std::process::Command::new(OPEN)
             .arg(path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -658,7 +659,7 @@ impl App {
             .spawn()
             .is_ok();
         if !ok {
-            self.set_status(format!("No se pudo abrir (xdg-open): {path}"), true);
+            self.set_status(format!("No se pudo abrir ({OPEN}): {path}"), true);
         }
     }
 

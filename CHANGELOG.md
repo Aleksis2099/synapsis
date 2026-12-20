@@ -1,5 +1,13 @@
 # Cambios
 
+## 0.8.0 — 2026-12-19
+
+- synapsis funciona en macOS (en pruebas) y en Windows dentro de WSL, con el mismo instalador.
+- El instalador descarga el programa ya compilado: tarda segundos y no necesita Rust. Lo sigue
+  compilando dentro de una copia del repositorio o si no hay programa para ese equipo.
+- `syn update` mira la última versión publicada, no el código en desarrollo.
+- Corregido: para compilar hace falta Rust 1.89, no 1.85 como se indicaba.
+
 ## 0.7.1 — 2026-12-19
 
 - Los grupos se pliegan y despliegan con un clic en su título, y así se quedan al volver a abrir.

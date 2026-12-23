@@ -86,6 +86,11 @@ pub const THEMES: [Theme; 5] = [
     },
 ];
 
+/// Whether a theme would swap this color for its own.
+pub fn is_base(c: Color) -> bool {
+    BASE.contains(&c)
+}
+
 /// Position of a theme by its name; the first one if it is unknown.
 pub fn index(name: &str) -> usize {
     THEMES.iter().position(|t| t.name == name).unwrap_or(0)

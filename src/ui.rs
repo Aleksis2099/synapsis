@@ -462,6 +462,14 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
                 }
             }
             for (i, path) in m.images.iter().enumerate() {
+                let x = spans_w(&g);
+                for row in crate::images::preview(path, width.saturating_sub(x)) {
+                    let w = row.len();
+                    let mut l = g.clone();
+                    l.extend(row);
+                    r.push(Line::from(l));
+                    r.hit_last(x, w, Hit::OpenImage(path.clone()));
+                }
                 let mut l = g.clone();
                 l.push(Span::styled(format!("▣ Imagen #{} ", i + 1), fg(YELLOW)));
                 l.push(Span::styled(format!("· {} ", crate::images::size_label(path)), fg(DIM)));

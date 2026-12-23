@@ -42,7 +42,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **Local o en la nube**: Ollama (API nativa), cualquier servidor compatible con OpenAI y Anthropic.
   `/connect` añade proveedores de forma interactiva.
 - **Ratón**: clic en chats, modelos, modos y botones. Arrastra para **seleccionar y copiar** texto.
-- **Imágenes**: Ctrl+V pega una captura y también puedes arrastrar archivos. Funciona con modelos con visión.
+- **Imágenes**: Ctrl+V pega una captura y también puedes arrastrar archivos; se ven en el chat. Funciona con modelos con visión.
 - **`@archivo`**: etiqueta archivos o carpetas y su contenido va con el mensaje.
 - **`/web`**: búsqueda en internet con un SearXNG local, también para modelos locales.
 - **`!comando`**: ejecuta en tu shell (incluso con `sudo`) y el modelo ve la salida.
@@ -233,7 +233,8 @@ sección con su color. Los chats sin grupo van al final, debajo de una línea.
   archivos se etiquetan con `@`.
 - `@foto.png` también adjunta la imagen.
 
-En el texto aparece `[Imagen #1]`; si borras esa marca, la imagen no se envía. Admite PNG, JPEG,
+En el texto aparece `[Imagen #1]`; si borras esa marca, la imagen no se envía. Al enviarla, el chat
+muestra una vista previa pequeña; con un clic se abre en tu visor de imágenes. Admite PNG, JPEG,
 WebP y GIF de hasta 20 MB. El modelo tiene que aceptar imágenes, por ejemplo `gemma4`, `qwen2.5vl` o
 `llava` en Ollama, Claude o GPT-4o.
 

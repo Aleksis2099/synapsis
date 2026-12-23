@@ -1,5 +1,10 @@
 # Cambios
 
+## 0.9.0 — 2026-12-22
+
+- Las imágenes se ven en el chat: debajo del mensaje aparece una vista previa pequeña, hecha con
+  bloques de colores para que funcione en cualquier terminal. Un clic la abre en tu visor.
+
 ## 0.8.0 — 2026-12-19
 
 - synapsis funciona en macOS (en pruebas) y en Windows dentro de WSL, con el mismo instalador.

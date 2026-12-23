@@ -2,12 +2,16 @@
 //! pasted file path, stored under `~/.local/share/synapsis/images/`, and sent
 //! base64-encoded to models that accept images.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use ratatui::style::{Color, Style};
+use ratatui::text::Span;
 
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -92,6 +96,61 @@ pub fn is_image_path(p: &Path) -> bool {
 /// The placeholder put in the input for the n-th pasted image (1-based).
 pub fn placeholder(n: usize) -> String {
     format!("[Imagen #{n}]")
+}
+
+// ── preview ──────────────────────────────────────────────────────────────────
+
+/// Largest preview, in terminal cells.
+const PREVIEW_COLS: u32 = 40;
+const PREVIEW_ROWS: u32 = 12;
+
+/// Small copy of an image, decoded once per path (None if it cannot be read).
+fn thumbnail(path: &str) -> Option<image::RgbaImage> {
+    static CACHE: Mutex<BTreeMap<String, Option<image::RgbaImage>>> = Mutex::new(BTreeMap::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(path.to_string())
+        .or_insert_with(|| {
+            let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+            let small = img.width() <= PREVIEW_COLS && img.height() <= PREVIEW_ROWS * 2;
+            Some(if small { img } else { img.thumbnail(PREVIEW_COLS, PREVIEW_ROWS * 2) }.to_rgba8())
+        })
+        .clone()
+}
+
+/// Lines of a preview at most `cols` wide. Each cell shows two pixels with a
+/// half block (top one as text color, bottom one as background), so it works
+/// in any terminal with colors. Transparent pixels show the background.
+pub fn preview(path: &str, cols: usize) -> Vec<Vec<Span<'static>>> {
+    let Some(mut img) = thumbnail(path) else { return Vec::new() };
+    let cols = (cols as u32).min(PREVIEW_COLS);
+    if img.width() > cols && cols > 0 {
+        let h = (img.height() * cols / img.width()).max(1);
+        img = image::imageops::resize(&img, cols, h, image::imageops::FilterType::Triangle);
+    }
+    let px = |x: u32, y: u32| {
+        let p = img.get_pixel_checked(x, y)?;
+        (p[3] >= 128).then(|| color(p[0], p[1], p[2]))
+    };
+    (0..img.height().div_ceil(2))
+        .map(|row| {
+            (0..img.width())
+                .map(|x| match (px(x, row * 2), px(x, row * 2 + 1)) {
+                    (Some(t), Some(b)) => Span::styled("▀", Style::default().fg(t).bg(b)),
+                    (Some(t), None) => Span::styled("▀", Style::default().fg(t)),
+                    (None, Some(b)) => Span::styled("▄", Style::default().fg(b)),
+                    (None, None) => Span::raw(" "),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// An image color; one that is exactly an interface color is nudged so the
+/// theme does not swap it.
+fn color(r: u8, g: u8, b: u8) -> Color {
+    let c = Color::Rgb(r, g, b);
+    if crate::theme::is_base(c) { Color::Rgb(r, g, b ^ 1) } else { c }
 }
 
 // ── clipboard ────────────────────────────────────────────────────────────────
@@ -318,6 +377,39 @@ fn split_shell_words(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_half_blocks() {
+        let path = std::env::temp_dir().join(format!("synapsis-preview-{}.png", std::process::id()));
+        // 2×4 pixels: red over green, blue over transparent; the bottom row is all transparent.
+        let mut img = image::RgbaImage::new(2, 4);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(0, 1, image::Rgba([0, 255, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+        img.save(&path).unwrap();
+        let p = path.to_str().unwrap();
+
+        let rows = preview(p, 80);
+        assert_eq!(rows.len(), 2, "four pixels tall → two lines");
+        let cells: Vec<_> = rows.iter().map(|r| r.iter().map(|s| (s.content.to_string(), s.style.fg, s.style.bg)).collect::<Vec<_>>()).collect();
+        assert_eq!(cells[0][0], ("▀".into(), Some(Color::Rgb(255, 0, 0)), Some(Color::Rgb(0, 255, 0))));
+        assert_eq!(cells[0][1], ("▀".into(), Some(Color::Rgb(0, 0, 255)), None));
+        assert_eq!(cells[1], vec![(" ".to_string(), None, None); 2]);
+
+        // A big image fits in the width it is given, and a missing one shows nothing.
+        let wide = path.with_extension("wide.png");
+        image::RgbaImage::from_pixel(400, 100, image::Rgba([9, 9, 9, 255])).save(&wide).unwrap();
+        let rows = preview(wide.to_str().unwrap(), 20);
+        assert!(rows.iter().all(|r| r.len() == 20), "{:?}", rows.iter().map(Vec::len).collect::<Vec<_>>());
+        assert_eq!(rows.len(), 3);
+        assert!(preview("/no/existe.png", 40).is_empty());
+
+        // A pixel with exactly an interface color keeps its own color under any theme.
+        let Color::Rgb(r, g, b) = crate::theme::FG else { unreachable!() };
+        assert!(!crate::theme::is_base(color(r, g, b)));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&wide);
+    }
 
     #[test]
     fn paths_and_sniffing() {

@@ -38,10 +38,6 @@ impl Mode {
     }
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub name: String,
@@ -110,6 +106,9 @@ pub struct Config {
     pub agent_prompt: String,
     #[serde(default = "default_steps")]
     pub max_agent_steps: usize,
+    /// After the first answer the model gives the chat a name.
+    #[serde(default = "yes")]
+    pub auto_title: bool,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
@@ -150,6 +149,10 @@ fn default_steps() -> usize {
     60
 }
 
+fn yes() -> bool {
+    true
+}
+
 pub const DEFAULT_CONFIG: &str = r#"# Configuración de synapsis
 # Se crea automáticamente la primera vez. Edítala y reinicia synapsis.
 
@@ -166,6 +169,9 @@ system_prompt = ""
 agent_prompt = ""
 # Máximo de pasos (llamadas al modelo) por turno en modo agente.
 max_agent_steps = 60
+# Tras la primera respuesta, el modelo le pone nombre al chat (una petición corta más).
+# Con false se queda la primera frase; /title sugiere un nombre cuando quieras.
+auto_title = true
 
 # Búsqueda web con /web (SearXNG local). Si no responde, se ejecuta start_command.
 [web]

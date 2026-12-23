@@ -4,6 +4,10 @@
 
 - Las imágenes se ven en el chat: debajo del mensaje aparece una vista previa pequeña, hecha con
   bloques de colores para que funcione en cualquier terminal. Un clic la abre en tu visor.
+- Los chats se nombran según su tema: tras la primera respuesta, el modelo les pone un nombre corto
+  en lugar de la primera frase. Se apaga con `auto_title = false` en `config.toml`.
+- `/title` (o `/titulo`) sugiere un nombre nuevo según todo el chat; se acepta o se cambia en el
+  cuadro de renombrar, y nunca se aplica sin preguntar.
 
 ## 0.8.0 — 2026-12-19
 

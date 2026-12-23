@@ -48,7 +48,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **`!comando`**: ejecuta en tu shell (incluso con `sudo`) y el modelo ve la salida.
 - **Skills**: instrucciones reutilizables (`/nombre petición`) que solo se cargan cuando las usas.
 - **Varios chats a la vez**, guardados en disco. `Ctrl+R` o `syn -r` continúa uno anterior, y puedes
-  organizarlos en **grupos** con nombre y color (`F3`).
+  organizarlos en **grupos** con nombre y color (`F3`). El modelo les pone **nombre** según el tema.
 - **Cada chat recuerda su carpeta**, así el agente siempre trabaja en el proyecto correcto.
 - **`/compact`** resume los chats largos y **`/retry`** repite la última respuesta.
 - **Temas** con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro.
@@ -196,7 +196,7 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Chats largos y respuestas repetidas
 
@@ -204,6 +204,16 @@ Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/
   anterior se queda en pantalla. Un resumen pierde detalles: si necesitas algo exacto, repítelo.
 - **`/retry`** borra la última respuesta y la pide de nuevo. Puedes cambiar antes de modelo con
   `Ctrl+P`. En modo agente, lo que ya cambió en tus archivos no se deshace.
+
+## Nombres de los chats
+
+- Al empezar, el chat se llama como tu primera frase. Cuando llega la primera respuesta, el modelo
+  le pone un nombre corto según el tema (por ejemplo «Tasas de cambio MXN a DOP»). Es una petición
+  pequeña más, en segundo plano, y no cambia un nombre que hayas puesto tú.
+- **`/title`** (o `/titulo`) pide al modelo un nombre nuevo según todo el chat, útil si el tema
+  cambió. Aparece en el cuadro de renombrar: Enter lo acepta (puedes editarlo antes) y Esc lo deja
+  como estaba. Nunca cambia el nombre sin preguntarte.
+- Para no usar el nombre automático, pon `auto_title = false` en `config.toml`.
 
 ## Grupos de chats
 
@@ -221,7 +231,7 @@ sección con su color. Los chats sin grupo van al final, debajo de una línea.
 - Haz **clic** en chats, en el modelo, en los modos, en `⧉ copiar` y en `▸` para desplegar el
   razonamiento o la salida de las herramientas. Arrastra el borde del panel lateral para cambiar su ancho.
 - **Doble clic** en un chat del panel (o clic en `✎`) para cambiarle el nombre. También con `F2` o
-  `/rename nombre`. Si lo dejas vacío, vuelve al nombre automático.
+  `/rename nombre`. Si lo dejas vacío, vuelve a la primera frase del chat.
 - **Arrastra sobre el texto** (mensajes o entrada): al soltar queda copiado al portapapeles y a la
   selección primaria (clic central). Si pasas del borde, el chat se desplaza.
 - **Shift+arrastrar** usa la selección propia de la terminal.

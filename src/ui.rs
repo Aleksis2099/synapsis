@@ -1580,6 +1580,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("", "Comandos (escribe / para ver el menú)"),
         ("/connect [proveedor]", "Añadir un proveedor o su API key"),
         ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),
+        ("/title", "Sugerir un nombre para el chat según lo que se habla"),
         ("/retry", "Repetir la última respuesta"),
         ("/compact", "Resumir un chat largo para que el modelo no olvide"),
         ("/theme", "Cambiar los colores"),

@@ -96,6 +96,7 @@ const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
     ("plan", "", "Agente en modo plan: solo lee y propone", SlashKind::Command),
     ("auto", "", "Agente en modo auto: no pide permiso (este chat)", SlashKind::Command),
     ("rename", "[nombre]", "Cambiar el nombre de este chat", SlashKind::Command),
+    ("title", "", "Sugerir un nombre según lo que se habla en el chat", SlashKind::Command),
     ("group", "[nombre]", "Poner este chat en un grupo", SlashKind::Command),
     ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
     ("retry", "", "Repetir la última respuesta", SlashKind::Command),
@@ -899,6 +900,53 @@ impl App {
         self.open_name_dialog(RenameTarget::Title(s.id.clone()), &s.title.clone());
     }
 
+    /// `/title`: the model proposes a name, shown in the rename dialog to accept or change.
+    fn suggest_title(&mut self) {
+        if !live(&self.cur().messages).iter().any(|m| m.role == Role::Assistant) {
+            self.set_status("Todavía no hay de qué ponerle nombre", false);
+        } else if self.model_ready() {
+            self.request_title(self.current, true);
+            self.set_status("Pensando un nombre…", false);
+        }
+    }
+
+    fn request_title(&mut self, idx: usize, suggest: bool) {
+        let s = &self.sessions[idx];
+        let Some(client) = self.clients.get(&s.provider).cloned() else { return };
+        let (session, model, messages, tx) = (s.id.clone(), s.model.clone(), s.messages.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let result = agent::title(client, model, messages).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::Title { session, suggest, result });
+        });
+    }
+
+    fn title_result(&mut self, session: &str, suggest: bool, result: Result<(String, crate::llm::Usage), String>) {
+        let Some(idx) = self.sessions.iter().position(|s| s.id == session) else { return };
+        let (title, usage) = match result {
+            Ok(r) => r,
+            Err(e) if suggest => return self.set_status(format!("No se pudo sugerir un nombre: {e}"), true),
+            Err(_) => return,
+        };
+        let s = &mut self.sessions[idx];
+        s.usage.input += usage.input;
+        s.usage.output += usage.output;
+        if !suggest {
+            // The first answer's name, unless the user chose one meanwhile.
+            if !s.renamed {
+                s.title = title;
+            }
+            s.save();
+        } else if idx == self.current && matches!(self.modal, Modal::None) {
+            s.save();
+            self.open_name_dialog(RenameTarget::Title(session.to_string()), &title);
+            self.set_status("Nombre sugerido: Enter para usarlo, Esc para dejarlo como estaba", false);
+        } else {
+            s.save();
+            let t = s.display_title();
+            self.set_status(format!("Nombre sugerido para «{t}»: «{title}» (usa /rename)"), false);
+        }
+    }
+
     fn open_name_dialog(&mut self, target: RenameTarget, text: &str) {
         let mut field = Input::new();
         field.set_text(text);
@@ -1267,6 +1315,7 @@ impl App {
                 let id = self.cur().id.clone();
                 self.rename(&id, arg);
             }
+            "/title" | "/titulo" | "/título" => self.suggest_title(),
             "/help" | "/ayuda" => self.modal = Modal::Help,
             "/quit" | "/exit" | "/salir" => self.quit = true,
             "/clear" => {
@@ -1661,6 +1710,7 @@ impl App {
                 }
             }
             AppEvent::Run { session, run, ev } => self.on_run_event(&session, run, ev),
+            AppEvent::Title { session, suggest, result } => self.title_result(&session, suggest, result),
             AppEvent::ConnectTest { attempt, result } => self.connect_test_result(attempt, result),
             AppEvent::SudoProbe { session, command, needs_password } => {
                 self.status = None;
@@ -1748,10 +1798,16 @@ impl App {
                 s.rt.stream = None;
                 s.rt.approval = None;
                 s.save();
+                // After the first answer the model names the chat.
+                let first = s.messages.iter().filter(|m| m.role == Role::User && !m.summary).count() == 1;
+                let name = self.cfg.auto_title && first && !s.renamed && s.messages.iter().any(|m| m.role == Role::Assistant);
                 if !is_current {
                     s.rt.unread = true;
                     let t = s.display_title();
                     self.set_status(format!("«{t}» terminó"), false);
+                }
+                if name {
+                    self.request_title(idx, false);
                 }
             }
         }
@@ -2939,11 +2995,64 @@ mod tests {
         }
     }
 
+    async fn next_event(app: &mut App) {
+        let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
+        app.on_app_event(ev);
+    }
+
+    #[tokio::test]
+    async fn chat_titles() {
+        let replies = ["Mezcla harina y agua.", "«Recetas de pan».", "Unos días.", "Pan de masa madre", "!roto"];
+        let (url, seen) = fake_model(&replies).await;
+        let mut app = app_with_chats(&[]);
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        let status = |app: &App| app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+
+        // Nothing to name yet.
+        app.slash_command("/title");
+        assert!(status(&app).contains("Todavía"));
+
+        // Meanwhile the first sentence; after the first answer, the model's name.
+        app.input.set_text("hola, quiero hacer pan en casa");
+        app.send();
+        assert_eq!(app.cur().title, "hola, quiero hacer pan en casa");
+        wait_answer(&mut app).await;
+        next_event(&mut app).await;
+        assert_eq!((app.cur().title.as_str(), app.cur().renamed), ("Recetas de pan", false));
+        let asked = seen.lock().unwrap()[1].clone();
+        assert!(asked.to_string().contains("short title") && asked.to_string().contains("pan en casa"));
+        assert!(asked["tools"].is_null() || asked["tools"].as_array().unwrap().is_empty());
+
+        // Only after the first answer.
+        app.input.set_text("¿cuánto tarda la masa madre?");
+        app.send();
+        wait_answer(&mut app).await;
+        app.slash_command("/titulo");
+        next_event(&mut app).await;
+        assert_eq!(seen.lock().unwrap().len(), 4, "no name after the second answer");
+
+        // `/title` proposes; it changes only when accepted.
+        assert_eq!(app.cur().title, "Recetas de pan");
+        let Modal::Rename(r) = &app.modal else { panic!("rename dialog") };
+        assert_eq!(r.field.text(), "Pan de masa madre");
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!((app.cur().title.as_str(), app.cur().renamed), ("Pan de masa madre", true));
+
+        // If it fails, it says so and nothing changes.
+        app.slash_command("/title");
+        next_event(&mut app).await;
+        assert!(status(&app).contains("No se pudo sugerir") && matches!(app.modal, Modal::None));
+        assert_eq!(app.cur().title, "Pan de masa madre");
+    }
+
     #[tokio::test]
     async fn retry_and_compact() {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let (url, seen) = fake_model(&["mala", "buena", "!roto", "Le gusta el té.", "tres"]).await;
         let mut app = app_with_chats(&["otro"]);
+        app.cfg.auto_title = false;
         let mut p = app.cfg.provider("ollama").unwrap().clone();
         (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
         app.clients.insert("ollama".into(), Client::new(p));

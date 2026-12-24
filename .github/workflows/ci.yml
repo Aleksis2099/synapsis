@@ -36,20 +36,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          # Both on one machine: GitHub often has few Macs free.
+          - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - run: tar -czf syn-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release syn
-      # The Intel one can't be installed on the Arm machine that builds it.
-      - if: matrix.target != 'x86_64-apple-darwin'
-        name: El instalador lo descarga y lo instala
+      - run: |
+          for t in ${{ matrix.targets }}; do
+            rustup target add "$t"
+            cargo build --release --locked --target "$t"
+            tar -czf "syn-$t.tar.gz" -C "target/$t/release" syn
+          done
+      # It installs the one for this machine (the Intel Mac one can't run on Arm).
+      - name: El instalador lo descarga y lo instala
         run: /bin/bash < install.sh && out/bin/syn --version
         env:
           SYNAPSIS_RELEASES: file://${{ github.workspace }}
@@ -57,8 +62,8 @@ jobs:
           SYNAPSIS_REPO: /no-compilar
       - uses: actions/upload-artifact@v7
         with:
-          name: syn-${{ matrix.target }}
-          path: syn-${{ matrix.target }}.tar.gz
+          name: syn-${{ runner.os }}
+          path: syn-*.tar.gz
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

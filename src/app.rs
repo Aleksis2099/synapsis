@@ -2995,9 +2995,17 @@ mod tests {
         }
     }
 
-    async fn next_event(app: &mut App) {
-        let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
-        app.on_app_event(ev);
+    /// Handle events until the name asked of the model arrives (others, like the model
+    /// list, may come first).
+    async fn wait_title(app: &mut App) {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
+            let title = matches!(ev, AppEvent::Title { .. });
+            app.on_app_event(ev);
+            if title {
+                return;
+            }
+        }
     }
 
     #[tokio::test]
@@ -3019,7 +3027,7 @@ mod tests {
         app.send();
         assert_eq!(app.cur().title, "hola, quiero hacer pan en casa");
         wait_answer(&mut app).await;
-        next_event(&mut app).await;
+        wait_title(&mut app).await;
         assert_eq!((app.cur().title.as_str(), app.cur().renamed), ("Recetas de pan", false));
         let asked = seen.lock().unwrap()[1].clone();
         assert!(asked.to_string().contains("short title") && asked.to_string().contains("pan en casa"));
@@ -3030,7 +3038,7 @@ mod tests {
         app.send();
         wait_answer(&mut app).await;
         app.slash_command("/titulo");
-        next_event(&mut app).await;
+        wait_title(&mut app).await;
         assert_eq!(seen.lock().unwrap().len(), 4, "no name after the second answer");
 
         // `/title` proposes; it changes only when accepted.
@@ -3042,7 +3050,7 @@ mod tests {
 
         // If it fails, it says so and nothing changes.
         app.slash_command("/title");
-        next_event(&mut app).await;
+        wait_title(&mut app).await;
         assert!(status(&app).contains("No se pudo sugerir") && matches!(app.modal, Modal::None));
         assert_eq!(app.cur().title, "Pan de masa madre");
     }

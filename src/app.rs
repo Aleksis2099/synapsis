@@ -2622,7 +2622,7 @@ mod tests {
         assert_eq!(app.input.text(), "mira [Imagen #1] @notas.txt ");
         assert_eq!(app.pending_images.len(), 1);
         let stored = app.pending_images[0].clone();
-        assert!(stored.ends_with(".png") && stored.contains("synapsis/images/"));
+        assert!(stored.ends_with(".png") && std::path::Path::new(&stored).parent().unwrap().ends_with("synapsis/images"));
         assert_eq!(std::fs::read(&stored).unwrap(), std::fs::read(&img).unwrap());
         let _ = std::fs::remove_file(&stored);
         let _ = std::fs::remove_dir_all(&dir);

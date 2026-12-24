@@ -1399,7 +1399,7 @@ fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
     let preview = tools::preview(&p.call.name, &p.args);
     let name = p.call.name.clone();
     let what = match name.as_str() {
-        "bash" => "ejecutar un comando",
+        tools::SHELL_TOOL => "ejecutar un comando",
         "edit_file" => "editar un archivo",
         "write_file" => "escribir un archivo",
         _ => "usar una herramienta",
@@ -1556,7 +1556,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         ("/web <pregunta>", "Buscar en internet en ese mensaje"),
         ("Esc · Ctrl+C", "Detener la respuesta o el comando"),
         ("Ctrl+Y", "Copiar la última respuesta"),
-        ("Ctrl+V", "Pegar imagen o texto del portapapeles"),
+        ("Ctrl+V · Alt+V", "Pegar imagen o texto (en Windows, Alt+V)"),
         ("PgUp / PgDn · rueda", "Desplazar el chat"),
         ("", "Modos y modelos"),
         ("Shift+Tab · Ctrl+T", "Cambiar entre Chat y Agente"),

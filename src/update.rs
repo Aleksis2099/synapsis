@@ -7,7 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 
-const INSTALLER: &str = "https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh";
+const INSTALLER: &str = if cfg!(windows) {
+    "https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.ps1"
+} else {
+    "https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh"
+};
 /// Redirects to `…/releases/tag/vX.Y.Z`. The Cargo.toml in `main` can be ahead
 /// of it: a release takes some minutes to build.
 const LATEST: &str = "https://github.com/Aleksis2099/synapsis/releases/latest";
@@ -35,8 +39,16 @@ async fn get(url: &str) -> Result<reqwest::Response> {
 }
 
 async fn install(script: &str) -> Result<()> {
-    let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg("-s").stdin(Stdio::piped());
+    let shell = crate::shell::NAME;
+    // bash reads the script from its input; PowerShell gets it whole as the command.
+    let mut cmd = if cfg!(windows) {
+        crate::shell::command(script, false)
+    } else {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-s");
+        cmd
+    };
+    cmd.stdin(if cfg!(windows) { Stdio::null() } else { Stdio::piped() });
     // Replace this very program, wherever it was installed (PREFIX/bin/syn).
     if std::env::var_os("SYNAPSIS_PREFIX").is_none()
         && let Ok(exe) = std::env::current_exe()
@@ -45,10 +57,11 @@ async fn install(script: &str) -> Result<()> {
     {
         cmd.env("SYNAPSIS_PREFIX", prefix);
     }
-    let mut child = cmd.spawn().context("no se pudo ejecutar bash")?;
-    let mut stdin = child.stdin.take().context("no se pudo ejecutar bash")?;
-    let sent = stdin.write_all(script.as_bytes()).await;
-    drop(stdin);
+    let mut child = cmd.spawn().with_context(|| format!("no se pudo ejecutar {shell}"))?;
+    let sent = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(script.as_bytes()).await,
+        None => Ok(()),
+    };
     if !child.wait().await?.success() {
         bail!("la actualización no terminó; sigues con synapsis {CURRENT}");
     }

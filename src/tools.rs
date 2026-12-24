@@ -70,8 +70,12 @@ pub fn specs() -> Vec<ToolSpec> {
             }, "required": ["path", "content"]}),
         ),
         t(
-            "bash",
-            "Run a shell command with bash in the working directory and return stdout, stderr and the exit code. No stdin is available; do not start interactive programs or servers that never exit.",
+            SHELL_TOOL,
+            if cfg!(windows) {
+                "Run a PowerShell command in the working directory and return stdout, stderr and the exit code. No stdin is available; do not start interactive programs or servers that never exit."
+            } else {
+                "Run a shell command with bash in the working directory and return stdout, stderr and the exit code. No stdin is available; do not start interactive programs or servers that never exit."
+            },
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_secs": {"type": "integer", "description": "Default 120, max 600."}
@@ -80,8 +84,12 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The tool that runs commands. On Windows it has another name, so the model
+/// writes PowerShell and not bash.
+pub const SHELL_TOOL: &str = if cfg!(windows) { "powershell" } else { "bash" };
+
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "bash")
+    matches!(name, "write_file" | "edit_file" | SHELL_TOOL)
 }
 
 /// True if the call edits a file inside `cwd`, following symlinks. `.git` is left
@@ -131,7 +139,7 @@ pub fn summarize(name: &str, args: &Value) -> String {
         format!("{first}{more}")
     };
     match name {
-        "bash" => one_line(s(args, "command")),
+        SHELL_TOOL => one_line(s(args, "command")),
         "grep" => {
             let mut out = format!("/{}/", s(args, "pattern"));
             if !s(args, "path").is_empty() {
@@ -171,7 +179,7 @@ pub fn preview(name: &str, args: &Value) -> Vec<(PreviewKind, String)> {
     use PreviewKind::*;
     let mut out = Vec::new();
     match name {
-        "bash" => {
+        SHELL_TOOL => {
             for l in s(args, "command").lines() {
                 out.push((Plain, format!("$ {l}")));
             }
@@ -221,7 +229,7 @@ fn truncate_middle(text: String) -> String {
 
 pub async fn execute(name: &str, args: Value, cwd: PathBuf) -> Result<String, String> {
     let res = match name {
-        "bash" => bash(&args, &cwd).await,
+        SHELL_TOOL => bash(&args, &cwd).await,
         "read_file" | "write_file" | "edit_file" | "list_dir" | "glob" | "grep" => {
             let name = name.to_string();
             tokio::task::spawn_blocking(move || match name.as_str() {
@@ -420,9 +428,7 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
         return Err("Missing `command`".into());
     }
     let secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600);
-    let child = tokio::process::Command::new("bash")
-        .arg("-c")
-        .arg(command)
+    let child = crate::shell::command(command, false)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -432,7 +438,7 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
         .env("GIT_PAGER", "cat")
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("no se pudo ejecutar bash: {e}"))?;
+        .map_err(|e| format!("no se pudo ejecutar {}: {e}", crate::shell::NAME))?;
     match tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await {
         Err(_) => Err(format!("El comando superó el tiempo límite de {secs}s y se detuvo")),
         Ok(Err(e)) => Err(e.to_string()),

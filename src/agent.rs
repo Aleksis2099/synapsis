@@ -83,8 +83,8 @@ impl Perms {
 
 /// Sent with the user's message rather than in the system prompt, so switching
 /// modes never rewrites what the model already saw.
-pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not call edit_file, write_file or bash; \
-they will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \
+pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not edit or write files or run commands; \
+those tools will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \
 change, what changes, how to verify) and stop. The user will turn plan mode off when they want it done.]";
 pub const PLAN_OFF: &str = "[Plan mode is off: you can edit files and run commands again.]";
 
@@ -152,13 +152,13 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 "You are an AI coding agent running inside synapsis, a terminal client, on the user's machine.\n\
                  Working directory: {}\nPlatform: {} ({})\nToday's date: {}\n\n\
                  You can inspect and change the user's files and run commands with these tools: \
-                 list_dir, glob, grep, read_file, edit_file, write_file, bash.\n\n\
+                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}.\n\n\
                  Guidelines:\n\
                  - Explore before changing anything: read the relevant files first.\n\
                  - Prefer edit_file for targeted changes; use write_file for new files or full rewrites.\n\
                  - Paths are relative to the working directory unless absolute.\n\
-                 - Use bash to build, test, run git and similar. Commands have no stdin: avoid interactive \
-                 programs and servers that never exit.\n\
+                 - Use {shell} to build, test, run git and similar.{windows} Commands have no stdin: avoid \
+                 interactive programs and servers that never exit.\n\
                  - Writing files and running commands may need the user's approval; if a call is denied, \
                  adapt or ask the user what they want.\n\
                  - Verify your work (build, tests) when it is reasonable to do so.\n\
@@ -168,6 +168,8 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 chrono::Local::now().format("%Y-%m-%d"),
+                shell = tools::SHELL_TOOL,
+                windows = if cfg!(windows) { " Commands run in PowerShell, not bash." } else { "" },
             );
             for name in ["AGENTS.md", "CLAUDE.md"] {
                 let path = cwd.join(name);
@@ -409,8 +411,12 @@ mod tests {
         let (cwd, out) = (base.join("proj"), base.join("fuera"));
         std::fs::create_dir_all(cwd.join(".git")).unwrap();
         std::fs::create_dir_all(&out).unwrap();
-        std::os::unix::fs::symlink(&out, cwd.join("enlace")).unwrap();
-        std::os::unix::fs::symlink(out.join("no-existe"), cwd.join("roto")).unwrap();
+        // Links need special permission on Windows.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&out, cwd.join("enlace")).unwrap();
+            std::os::unix::fs::symlink(out.join("no-existe"), cwd.join("roto")).unwrap();
+        }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
@@ -450,7 +456,8 @@ mod tests {
             }
         };
         let write = |p: &str| json!({"path": p, "content": "x"});
-        let sh = || json!({"command": "true"});
+        let sh = || json!({"command": "echo ok"});
+        let bash = tools::SHELL_TOOL;
         use AgentMode::*;
 
         assert_eq!(call(Ask, "write_file", write("a.txt")).await, (false, true));
@@ -458,23 +465,27 @@ mod tests {
 
         assert_eq!(call(Edits, "write_file", write("sub/nuevo/a.txt")).await, (true, false));
         assert_eq!(call(Edits, "write_file", write(&cwd.join("b.txt").to_string_lossy())).await, (true, false));
-        assert_eq!(call(Edits, "bash", sh()).await, (false, true));
+        assert_eq!(call(Edits, bash, sh()).await, (false, true));
         let outside = out.join("c.txt").to_string_lossy().to_string();
-        for p in [outside.as_str(), "../fuera/c.txt", "nuevo/../../fuera/c.txt", "enlace/c.txt", "roto", ".git/config", "~/c.txt"] {
+        let mut paths = vec![outside.as_str(), "../fuera/c.txt", "nuevo/../../fuera/c.txt", ".git/config", "~/c.txt"];
+        if cfg!(unix) {
+            paths.extend(["enlace/c.txt", "roto"]);
+        }
+        for p in paths {
             assert_eq!(call(Edits, "write_file", write(p)).await, (false, true), "{p} must ask");
         }
 
         assert_eq!(call(Plan, "read_file", json!({"path": "b.txt"})).await, (true, false));
         assert_eq!(call(Plan, "write_file", write("plan.txt")).await, (false, false));
-        assert_eq!(call(Plan, "bash", sh()).await, (false, false));
+        assert_eq!(call(Plan, bash, sh()).await, (false, false));
         assert!(!cwd.join("plan.txt").exists());
 
-        assert_eq!(call(Auto, "bash", sh()).await, (true, false));
+        assert_eq!(call(Auto, bash, sh()).await, (true, false));
 
         // "Always allow" holds in Ask but never beats Plan.
-        ctx.perms.lock().unwrap().tools.insert("bash".into());
-        assert_eq!(call(Ask, "bash", sh()).await, (true, false));
-        assert_eq!(call(Plan, "bash", sh()).await, (false, false));
+        ctx.perms.lock().unwrap().tools.insert(bash.into());
+        assert_eq!(call(Ask, bash, sh()).await, (true, false));
+        assert_eq!(call(Plan, bash, sh()).await, (false, false));
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }

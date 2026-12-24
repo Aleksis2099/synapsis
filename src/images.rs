@@ -172,13 +172,15 @@ fn run(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
         buf
     });
     let start = Instant::now();
+    // PowerShell takes a while to start.
+    let limit = Duration::from_secs(if cfg!(windows) { 10 } else { 3 });
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let buf = reader.join().ok()?;
                 return status.success().then_some(buf);
             }
-            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+            Ok(None) if start.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(10))
             }
             _ => {
@@ -222,6 +224,38 @@ fn read_clipboard_macos() -> Clip {
     }
 }
 
+/// Windows: files copied in the Explorer give their paths, an image is saved as a
+/// PNG in the temporary folder and read from there.
+fn read_clipboard_windows() -> Clip {
+    let png = std::env::temp_dir().join(format!("synapsis-clip-{}.png", uuid::Uuid::new_v4().simple()));
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
+         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         $c = [Windows.Forms.Clipboard]\n\
+         if ($c::ContainsFileDropList()) {{ 'files'; $c::GetFileDropList() }}\n\
+         elseif ($c::ContainsImage()) {{ $c::GetImage().Save('{}', [Drawing.Imaging.ImageFormat]::Png); 'image' }}\n\
+         elseif ($c::ContainsText()) {{ 'text'; $c::GetText() }}\n",
+        png.display().to_string().replace('\'', "''"),
+    );
+    let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &crate::shell::encoded(&script)];
+    let out = run(crate::shell::powershell(), &args).unwrap_or_default();
+    let out = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    let (kind, rest) = out.split_once('\n').unwrap_or((&out, ""));
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    match kind.trim() {
+        "files" | "text" if !rest.is_empty() => Clip::Text(rest.to_string()),
+        "image" => {
+            let bytes = std::fs::read(&png).ok();
+            let _ = std::fs::remove_file(&png);
+            match bytes {
+                Some(b) if sniff(&b).is_some() => Clip::Image(b),
+                _ => Clip::Empty,
+            }
+        }
+        _ => Clip::Empty,
+    }
+}
+
 /// Bytes of a value that AppleScript prints as `«data PNGf89504E47…»`.
 fn applescript_data(s: &str) -> Option<Vec<u8>> {
     let hex = s.strip_prefix("«data ")?.strip_suffix('»')?.as_bytes().get(4..)?;
@@ -235,6 +269,9 @@ fn applescript_data(s: &str) -> Option<Vec<u8>> {
 pub fn read_clipboard() -> Clip {
     if cfg!(target_os = "macos") {
         return read_clipboard_macos();
+    }
+    if cfg!(windows) {
+        return read_clipboard_windows();
     }
     let (types, get): (Vec<String>, Box<dyn Fn(&str) -> Option<Vec<u8>>>) = if wayland() {
         let types = run("wl-paste", &["--list-types"]).unwrap_or_default();
@@ -307,7 +344,9 @@ fn as_path(item: &str, cwd: &Path) -> Option<PathBuf> {
     if let Some(rest) = s.strip_prefix("file://") {
         s = percent_decode(rest.strip_prefix("localhost").unwrap_or(rest));
     }
-    s = s.replace("\\ ", " ");
+    if !cfg!(windows) {
+        s = s.replace("\\ ", " ");
+    }
     if let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
@@ -355,7 +394,8 @@ fn split_shell_words(s: &str) -> Vec<String> {
             (Some(q), c) if c == q => quote = None,
             (Some(_), c) => cur.push(c),
             (None, '\'' | '"') => quote = Some(c),
-            (None, '\\') => {
+            // On Windows `\` is part of the path, not an escape.
+            (None, '\\') if !cfg!(windows) => {
                 if let Some(n) = chars.next() {
                     cur.push(n);
                 }
@@ -425,7 +465,11 @@ mod tests {
         assert_eq!(sniff(b"hola"), None);
         let one = |t: &str| pasted_paths(t, &root);
         assert_eq!(one(&format!("'{}'", a.display())), Some(vec![a.clone()]));
-        assert_eq!(one(&a.display().to_string().replace(' ', "\\ ")), Some(vec![a.clone()]));
+        if cfg!(unix) {
+            assert_eq!(one(&a.display().to_string().replace(' ', "\\ ")), Some(vec![a.clone()]));
+        }
+        // As Windows Terminal drops files: each one in double quotes.
+        assert_eq!(one(&format!("\"{}\" \"{}\"", a.display(), c.display())), Some(vec![a.clone(), c.clone()]));
         assert_eq!(one(&format!("file://{}", a.display().to_string().replace(' ', "%20"))), Some(vec![a.clone()]));
         assert_eq!(one("c.png"), Some(vec![c.clone()]));
         assert_eq!(one(&format!("'{}' {}", a.display(), c.display())), Some(vec![a.clone(), c.clone()]));
@@ -480,6 +524,39 @@ mod live {
         child.wait().unwrap();
         let c = read_clipboard();
         assert!(matches!(&c, Clip::Text(t) if t == "mañana ✓"), "text: {}", got(&c));
+    }
+
+    /// Replaces the clipboard, so it only runs in CI, like the one for macOS.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_clipboard() {
+        use super::{Clip, read_clipboard, run};
+        let set = |what: &str| {
+            let script = format!("Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n$c = [Windows.Forms.Clipboard]\n{what}");
+            let args = ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &crate::shell::encoded(&script)];
+            assert!(run(crate::shell::powershell(), &args).is_some(), "{what}");
+        };
+        let shown = |c: &Clip| match c {
+            Clip::Image(b) => format!("imagen de {} bytes", b.len()),
+            Clip::Text(t) => format!("texto {t:?}"),
+            Clip::Empty => "nada".into(),
+        };
+        set("$c::SetImage((New-Object Drawing.Bitmap 3, 2))");
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Image(b) if b.starts_with(b"\x89PNG")), "image: {}", shown(&c));
+        let file = std::env::temp_dir().join("synapsis clip.png");
+        std::fs::write(&file, b"x").unwrap();
+        set(&format!(
+            "$l = New-Object Collections.Specialized.StringCollection\n$null = $l.Add('{}')\n$c::SetFileDropList($l)",
+            file.display()
+        ));
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Text(t) if *t == file.display().to_string()), "file: {}", shown(&c));
+        set("$c::SetText('mañana ✓')");
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Text(t) if t == "mañana ✓"), "text: {}", shown(&c));
+        let _ = std::fs::remove_file(&file);
     }
 
     /// Needs an image in the clipboard: wl-copy < foto.png

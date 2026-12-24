@@ -242,7 +242,7 @@ mod live_tests {
         use crate::llm::{Role, ToolCall};
         use ratatui::{Terminal, backend::TestBackend};
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
-        let mut app = App::new(cfg, "/tmp".into(), StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "gemma4:e4b".into())), resume: false });
+        let mut app = App::new(cfg, std::env::temp_dir(), StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "gemma4:e4b".into())), resume: false });
         app.current = 0;
         let s = app.cur_mut();
         s.push(Message::user("Arregla el bug en **main.rs** por favor"));
@@ -320,14 +320,17 @@ mod live_tests {
 
     #[test]
     fn auth_store_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("synapsis-auth-{}", std::process::id()));
         // Only this test reads XDG_DATA_HOME's effect on the auth file.
         unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
         crate::config::Auth::set("prueba", Some("sk-123")).unwrap();
         let path = crate::config::Auth::path();
         assert!(path.starts_with(&dir));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let cfg_path = dir.join("config.toml");
         std::fs::write(&cfg_path, "[[providers]]\nname = \"prueba\"\nkind = \"openai\"\nbase_url = \"http://x/v1\"\n").unwrap();
         let cfg = Config::load(Some(cfg_path)).unwrap();
@@ -350,7 +353,7 @@ mod live_tests {
         msg.web = true;
         let ctx = RunCtx {
             session: "w".into(), run: 1, client: client("ollama"), model, mode: Mode::Chat,
-            system: None, messages: vec![msg], cwd: "/tmp".into(), max_steps: 8,
+            system: None, messages: vec![msg], cwd: std::env::temp_dir(), max_steps: 8,
             perms: Default::default(), web: Some(Default::default()), tx,
         };
         tokio::spawn(crate::agent::run(ctx));

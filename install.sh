@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instalador de synapsis para Linux, macOS y Windows con WSL.
+# Instalador de synapsis para Linux, macOS y Windows con WSL (Windows sin WSL: install.ps1).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.sh | bash
 #   # o
@@ -75,6 +75,7 @@ download() {
         Linux-x86_64)  target=x86_64-unknown-linux-musl ;;
         Darwin-arm64)  target=aarch64-apple-darwin ;;
         Darwin-x86_64) target=x86_64-apple-darwin ;;
+        MINGW*|MSYS*|CYGWIN*) die "en Windows instálalo desde PowerShell: irm https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.ps1 | iex" ;;
         *) warn "no hay un programa ya compilado para $(uname -sm); se compila aquí"; return 1 ;;
     esac
     mkdir -p "$PREFIX/bin"

@@ -10,7 +10,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
-![Linux, macOS y WSL](https://img.shields.io/badge/plataforma-Linux%20%C2%B7%20macOS%20%C2%B7%20WSL-lightgrey.svg)
+![Linux, macOS y Windows](https://img.shields.io/badge/plataforma-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey.svg)
 
 </div>
 
@@ -37,12 +37,12 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 ## Características
 
 - **Dos modos**: *Chat* para conversar y *Agente* para trabajar en una carpeta con herramientas
-  (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`).
+  (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file` y `bash`, o `powershell` en Windows).
 - **Cuatro permisos para el agente**, con `Tab`: *Preguntar*, *Aceptar ediciones*, *Plan* (solo lectura) y *Auto*.
 - **Local o en la nube**: Ollama (API nativa), cualquier servidor compatible con OpenAI y Anthropic.
   `/connect` añade proveedores de forma interactiva.
 - **Ratón**: clic en chats, modelos, modos y botones. Arrastra para **seleccionar y copiar** texto.
-- **Imágenes**: Ctrl+V pega una captura y también puedes arrastrar archivos; se ven en el chat. Funciona con modelos con visión.
+- **Imágenes**: Ctrl+V (Alt+V en Windows) pega una captura y también puedes arrastrar archivos; se ven en el chat. Funciona con modelos con visión.
 - **`@archivo`**: etiqueta archivos o carpetas y su contenido va con el mensaje.
 - **`/web`**: búsqueda en internet con un SearXNG local, también para modelos locales.
 - **`!comando`**: ejecuta en tu shell (incluso con `sudo`) y el modelo ve la salida.
@@ -52,7 +52,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **Cada chat recuerda su carpeta**, así el agente siempre trabaja en el proyecto correcto.
 - **`/compact`** resume los chats largos y **`/retry`** repite la última respuesta.
 - **Temas** con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro.
-- **Claves de API** guardadas solo en tu equipo, con permisos 600.
+- **Claves de API** guardadas solo en tu equipo, que solo tu usuario puede leer.
 - **`syn update`** actualiza a la última versión.
 
 ## Instalación
@@ -75,14 +75,26 @@ En macOS está **en pruebas**: si algo falla, cuéntalo en
 
 ### Windows
 
-synapsis funciona dentro de WSL, el Linux que ofrece Microsoft:
+Abre **PowerShell** (no hace falta como administrador) y pega:
 
-1. Abre PowerShell como administrador, ejecuta `wsl --install` y reinicia.
-2. Abre **Ubuntu** desde el menú Inicio y crea tu usuario.
-3. Pega ahí el mismo comando `curl` de arriba y después ejecuta `syn`.
+```powershell
+irm https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.ps1 | iex
+```
 
-Tus archivos de Windows están en `/mnt/c/Users/<tu usuario>`. Copiar texto funciona en Windows
-Terminal; pegar imágenes puede no funcionar.
+Descarga `syn.exe`, lo deja en `~\.local\bin` y añade esa carpeta a tu `PATH`. Después escribe `syn`.
+Funciona en Windows 10 y 11 de 64 bits, también en los de ARM.
+
+En Windows está **en pruebas**: si algo falla, cuéntalo en
+[Issues](https://github.com/Aleksis2099/synapsis/issues). Diferencias con Linux:
+
+- Usa **Windows Terminal** (viene con Windows 11). En la consola antigua se ve peor.
+- **Alt+V** pega imágenes: Windows Terminal se queda con Ctrl+V y no pega imágenes.
+- `!comando` y el agente usan **PowerShell** (`pwsh` si lo tienes instalado). `!sudo` no pide contraseña:
+  se ejecuta tal cual.
+- `/web` necesita un SearXNG que instales por tu cuenta; `--searxng` es solo para Linux y macOS.
+
+También puedes usar synapsis dentro de WSL, el Linux de Microsoft: instala Ubuntu con `wsl --install`
+y pega ahí el comando `curl` de Linux.
 
 ### Desde el código
 
@@ -113,8 +125,8 @@ Sin descargar el repositorio: `curl -fsSL …/install.sh | bash -s -- --searxng`
 syn update
 ```
 
-Si hay una versión nueva en GitHub, la descarga y reemplaza `syn`. Tus chats y tu
-configuración no se tocan. synapsis nunca se actualiza solo.
+Si hay una versión nueva en GitHub, la descarga y reemplaza `syn` (en Windows, con `install.ps1`).
+Tus chats y tu configuración no se tocan. synapsis nunca se actualiza solo.
 
 Con una versión anterior a la 0.6.0, que no tiene `syn update`, repite el comando `curl` de arriba.
 Si trabajas en tu propia copia del repositorio: `git pull && ./install.sh`.
@@ -189,7 +201,7 @@ la lista.
 | Esc · Ctrl+C | Detener la respuesta |
 | Ctrl+O | Activar o quitar el modo Auto del agente |
 | Ctrl+Y | Copiar la última respuesta |
-| Ctrl+V | Pegar una imagen (o texto) del portapapeles |
+| Ctrl+V · Alt+V | Pegar una imagen (o texto) del portapapeles. En Windows, Alt+V |
 | Ctrl+B | Mostrar u ocultar el panel lateral |
 | PgUp / PgDn · rueda | Desplazar el chat |
 | F1 | Ayuda |
@@ -238,7 +250,7 @@ sección con su color. Los chats sin grupo van al final, debajo de una línea.
 
 ## Imágenes
 
-- **Ctrl+V** pega la imagen del portapapeles.
+- **Ctrl+V** o **Alt+V** pega la imagen del portapapeles. En Windows, Alt+V.
 - **Arrastra un archivo** a la terminal (o pega su ruta). Las imágenes se adjuntan y los demás
   archivos se etiquetan con `@`.
 - `@foto.png` también adjunta la imagen.
@@ -307,9 +319,9 @@ páginas (Bluesky, por ejemplo) siguen sin leerse. En ese caso se avisa al model
 !cd ~/otro-proyecto
 ```
 
-- Se ejecuta en bash en la carpeta actual y la salida aparece en vivo.
+- Se ejecuta en bash (en Windows, en PowerShell) en la carpeta actual y la salida aparece en vivo.
 - El modelo la verá como contexto en tu siguiente mensaje («¿por qué falló?»).
-- **sudo** pide la contraseña en un diálogo enmascarado. No va al modelo ni a variables de entorno,
+- **sudo** (Linux y macOS) pide la contraseña en un diálogo enmascarado. No va al modelo ni a variables de entorno,
   y solo se recuerda en memoria 5 minutos.
 - No es una terminal interactiva: usa opciones no interactivas como `-y` o `--noconfirm`.
 
@@ -354,9 +366,11 @@ Resume el texto del usuario en 3–5 puntos, en su idioma.
 | Qué | Dónde |
 |---|---|
 | Configuración | `~/.config/synapsis/config.toml` |
-| Claves de `/connect` | `~/.local/share/synapsis/auth.json` (permisos 600) |
+| Claves de `/connect` | `~/.local/share/synapsis/auth.json` (permisos 600 en Linux y macOS) |
 | Chats | `~/.local/share/synapsis/sessions/` |
 | Imágenes pegadas | `~/.local/share/synapsis/images/` (se borran con su chat) |
+
+En Windows son las mismas carpetas dentro de tu usuario: `C:\Users\<tú>\.config\synapsis`, etc.
 
 synapsis no tiene telemetría. Solo se conecta a los proveedores que configures, a tu SearXNG
 local, a las páginas que el modelo abre con `/web` y a GitHub cuando ejecutas `syn update`.
@@ -381,8 +395,8 @@ src/
   llm/         openai.rs, anthropic.rs, ollama.rs, sse.rs
 ```
 
-Al subir una etiqueta `vX.Y.Z`, GitHub prueba el código en Linux y macOS, lo compila y publica los
-programas que descarga el instalador (`.github/workflows/ci.yml`).
+Al subir una etiqueta `vX.Y.Z`, GitHub prueba el código en Linux, macOS y Windows, lo compila y publica
+los programas que descargan los instaladores (`.github/workflows/ci.yml`).
 
 Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md).
 

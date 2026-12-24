@@ -1,5 +1,5 @@
-# Tests en Linux y Mac con cada cambio. Con una etiqueta vX.Y.Z, además publica
-# los programas que descarga install.sh.
+# Tests en Linux, Mac y Windows con cada cambio. Con una etiqueta vX.Y.Z, además
+# publica los programas que descargan install.sh e install.ps1.
 name: CI
 
 on:
@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26-intel]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -27,6 +27,8 @@ jobs:
       - run: cargo test --locked 2>&1 | tee -a test.log
       - if: runner.os == 'macOS' && !cancelled()
         run: cargo test --locked macos_clipboard -- --ignored 2>&1 | tee -a test.log
+      - if: runner.os == 'Windows' && !cancelled()
+        run: cargo test --locked windows_clipboard -- --ignored 2>&1 | tee -a test.log
       # Shown on the page of the run, without opening the log.
       - if: failure()
         run: grep -A3 -E "^error|panicked at" test.log | head -40 | sed 's/^/::error::/'
@@ -40,6 +42,7 @@ jobs:
           # Both on one Intel Mac: the Apple chip Macs are often all busy, and an
           # Intel Mac builds the Apple chip program just as well.
           - { os: macos-26-intel, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: windows-latest, targets: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -52,19 +55,40 @@ jobs:
           for t in ${{ matrix.targets }}; do
             rustup target add "$t"
             cargo build --release --locked --target "$t"
-            tar -czf "syn-$t.tar.gz" -C "target/$t/release" syn
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd "target/$t/release" && 7z a -tzip "../../../syn-$t.zip" syn.exe)
+            else
+              tar -czf "syn-$t.tar.gz" -C "target/$t/release" syn
+            fi
           done
       # It installs the one for this machine.
       - name: El instalador lo descarga y lo instala
+        if: runner.os != 'Windows'
         run: /bin/bash < install.sh && out/bin/syn --version
         env:
           SYNAPSIS_RELEASES: file://${{ github.workspace }}
           SYNAPSIS_PREFIX: ${{ github.workspace }}/out
           SYNAPSIS_REPO: /no-compilar
+      # With PowerShell 7 and with the Windows PowerShell every Windows has, as
+      # `irm … | iex` runs it; the second time it replaces the first one.
+      - name: El instalador de Windows lo descarga y lo instala
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Content install.ps1 -Raw | Invoke-Expression
+          out\bin\syn.exe --version
+          powershell -NoProfile -Command "Get-Content install.ps1 -Raw -Encoding UTF8 | Invoke-Expression"
+          if ($LASTEXITCODE) { exit 1 }
+          out\bin\syn.exe --version
+        env:
+          SYNAPSIS_RELEASES: file://${{ github.workspace }}
+          SYNAPSIS_PREFIX: ${{ github.workspace }}\out
       - uses: actions/upload-artifact@v7
         with:
           name: syn-${{ runner.os }}
-          path: syn-*.tar.gz
+          path: |
+            syn-*.tar.gz
+            syn-*.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -80,7 +104,7 @@ jobs:
         with:
           merge-multiple: true
       - run: >
-          gh release create "$GITHUB_REF_NAME" syn-*.tar.gz --verify-tag --title "synapsis ${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" syn-*.tar.gz syn-*.zip --verify-tag --title "synapsis ${GITHUB_REF_NAME#v}"
           --notes "Novedades: https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md"
         env:
           GH_TOKEN: ${{ github.token }}

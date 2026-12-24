@@ -195,9 +195,7 @@ async fn search(args: &Value, cfg: &WebConfig) -> Result<String, String> {
 
 /// Run the configured start command and wait until SearXNG answers.
 async fn start_searxng(cfg: &WebConfig, http: &reqwest::Client, base: &str) -> Result<(), String> {
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cfg.start_command)
+    let status = crate::shell::command(&cfg.start_command, false)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -229,7 +227,9 @@ async fn fetch_with(command: &str, url: &str) -> Option<String> {
     let mut cmd = tokio::process::Command::new(args.next()?);
     cmd.args(args).env_clear().stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-    for var in ["PATH", "HOME", "LANG"] {
+    // Windows programs also need to know where Windows and your folders are.
+    let windows: &[&str] = if cfg!(windows) { &["SystemRoot", "USERPROFILE", "TEMP", "TMP"] } else { &[] };
+    for var in ["PATH", "HOME", "LANG"].iter().chain(windows) {
         if let Some(v) = std::env::var_os(var) {
             cmd.env(var, v);
         }
@@ -451,6 +451,7 @@ mod tests {
         assert!(seen.is_ok());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_command_has_no_shell() {
         let dir = std::env::temp_dir().join(format!("syn-test-{}", uuid::Uuid::new_v4().simple()));

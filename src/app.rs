@@ -647,7 +647,13 @@ impl App {
     }
 
     fn open_image(&mut self, path: &str) {
-        const OPEN: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        const OPEN: &str = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
         if !std::path::Path::new(path).exists() {
             self.set_status("La imagen ya no existe", true);
             return;
@@ -1484,15 +1490,22 @@ impl App {
 
     fn change_dir(&mut self, target: &str) {
         let target = target.trim();
+        // `cd "C:\Mis cosas"`, as Windows Terminal writes a dropped folder.
+        let target = target.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(target);
         let home = dirs::home_dir().unwrap_or_default();
         let path = if target.is_empty() || target == "~" {
             home
-        } else if let Some(rest) = target.strip_prefix("~/") {
+        } else if let Some(rest) = target.strip_prefix("~/").or(target.strip_prefix("~\\").filter(|_| cfg!(windows))) {
             home.join(rest)
         } else {
             self.cwd.join(target)
         };
-        match path.canonicalize() {
+        // On Windows without the `\\?\` that canonicalize adds: cmd can't work there.
+        let real = path.canonicalize().map(|p| match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(s) if cfg!(windows) && !s.starts_with("UNC") => PathBuf::from(s),
+            _ => p,
+        });
+        match real {
             Ok(p) if p.is_dir() => {
                 self.cwd = p;
                 let _ = std::env::set_current_dir(&self.cwd);
@@ -1884,7 +1897,7 @@ impl App {
         }
     }
 
-    /// Ctrl+V: paste an image from the clipboard, or its text.
+    /// Ctrl+V or Alt+V: paste an image from the clipboard, or its text.
     fn paste_clipboard(&mut self) {
         match images::read_clipboard() {
             images::Clip::Image(bytes) => match images::store(&bytes) {
@@ -2055,7 +2068,8 @@ impl App {
                     self.set_status("Pulsa Ctrl+Q para salir", false);
                 }
             }
-            KeyCode::Char('v') if ctrl => self.paste_clipboard(),
+            // Alt+V too: Windows Terminal keeps Ctrl+V, and pastes nothing for an image.
+            KeyCode::Char('v') if ctrl || alt => self.paste_clipboard(),
             KeyCode::Char('n') if ctrl => self.new_session(),
             KeyCode::Char('p') if ctrl => self.open_picker(),
             KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
@@ -2549,7 +2563,7 @@ mod tests {
     async fn select_to_copy_and_paste_images() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         app.sessions.insert(0, Session::new("ollama", "m", Mode::Chat));
         app.current = 0;
         app.cur_mut().push(Message::user("primera línea del usuario"));
@@ -2613,7 +2627,7 @@ mod tests {
     async fn agent_modes_and_rename() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         app.sessions = vec![Session::new("ollama", "m", Mode::Chat), Session::new("ollama", "m", Mode::Chat)];
         app.sessions[1].push(Message::user("otro chat"));
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
@@ -2708,7 +2722,7 @@ mod tests {
     fn app_with_chats(titles: &[&str]) -> App {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         app.state = State::default();
         app.sessions = vec![Session::new("ollama", "m", Mode::Chat)];
         for (i, t) in titles.iter().enumerate() {
@@ -3239,7 +3253,7 @@ mod tests {
     async fn mouse_interactions() {
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
 
         draw(&mut term, &mut app);
@@ -3281,7 +3295,7 @@ mod tests {
         // Approval dialog: buttons answer the running agent.
         let (reply, mut wait) = tokio::sync::oneshot::channel();
         app.cur_mut().rt.approval = Some(PendingApproval {
-            call: ToolCall { id: "1".into(), name: "bash".into(), arguments: r#"{"command":"ls -la"}"#.into() },
+            call: ToolCall { id: "1".into(), name: crate::tools::SHELL_TOOL.into(), arguments: r#"{"command":"ls -la"}"#.into() },
             args: serde_json::json!({"command": "ls -la"}),
             reply,
             shown_at: Instant::now() - Duration::from_secs(1),
@@ -3352,7 +3366,7 @@ mod tests {
         std::fs::write(&path, crate::config::DEFAULT_CONFIG).unwrap();
         let cfg = Config::load(Some(path.clone())).unwrap();
         let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
 
         // The model picker offers "connect" as its first entry.
@@ -3440,6 +3454,7 @@ mod tests {
     }
 
     /// Process app events until the current session is idle.
+    #[cfg(unix)]
     async fn until_idle(app: &mut App) {
         while app.cur().busy() {
             let ev = tokio::time::timeout(Duration::from_secs(30), app.rx.recv()).await.unwrap().unwrap();
@@ -3447,12 +3462,14 @@ mod tests {
         }
     }
 
+    /// bash commands; shell.rs tries PowerShell on Windows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn shell_mode() {
         use crate::llm::{Role, prepare_history};
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
         typ(&mut app, "!printf 'uno\\ndos\\n'; echo fallo >&2; exit 2");
@@ -3519,7 +3536,7 @@ mod tests {
         use crate::llm::prepare_history;
         let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let opts = StartOptions { mode: None, model: Some(("ollama".into(), "m".into())), resume: false };
-        let mut app = App::new(cfg, "/tmp".into(), opts);
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
         let root = std::env::temp_dir().join(format!("synapsis-sk-{}", std::process::id()));
         std::fs::create_dir_all(root.join("resumir")).unwrap();
         std::fs::write(

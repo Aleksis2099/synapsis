@@ -246,10 +246,11 @@ base_url = "https://api.mistral.ai/v1"
 api_key_env = "MISTRAL_API_KEY"
 "#;
 
-/// `~/.config` or `~/.local/share`. On macOS too, where `dirs` answers with
-/// `~/Library/Application Support`: the same paths everywhere, as in the docs.
+/// `~/.config` or `~/.local/share`. On macOS and Windows too, where `dirs` answers
+/// with `~/Library/Application Support` or `%APPDATA%`: the same paths
+/// everywhere, as in the docs.
 fn base_dir(var: &str, linux: Option<PathBuf>, in_home: &str) -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", windows)) {
         return linux;
     }
     let set = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -379,7 +380,6 @@ impl Auth {
 
     pub fn set(name: &str, key: Option<&str>) -> Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut keys = Self::load();
         match key {
             Some(k) => keys.insert(name.to_string(), k.to_string()),
@@ -387,14 +387,14 @@ impl Auth {
         };
         std::fs::create_dir_all(data_dir())?;
         let path = Self::path();
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("no se pudo escribir {}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        // Only you can read it. On Windows your user folder already is private.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&path).with_context(|| format!("no se pudo escribir {}", path.display()))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         f.write_all(serde_json::to_string_pretty(&keys)?.as_bytes())?;
         Ok(())
     }

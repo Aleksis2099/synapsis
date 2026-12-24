@@ -1,5 +1,15 @@
 # Cambios
 
+## 0.10.0 — 2026-12-23
+
+- synapsis funciona en Windows sin WSL (en pruebas). Se instala desde PowerShell con
+  `irm https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.ps1 | iex`, sin
+  administrador, y `syn update` también funciona ahí.
+- En Windows, `!comando` y el agente usan PowerShell, y el agente lo sabe para escribir sus comandos.
+- Alt+V pega imágenes en cualquier sistema; en Windows es la forma de hacerlo, porque Windows
+  Terminal se queda con Ctrl+V.
+- GitHub prueba cada cambio también en Windows y publica `syn.exe` junto a los programas de Linux y Mac.
+
 ## 0.9.0 — 2026-12-22
 
 - Las imágenes se ven en el chat: debajo del mensaje aparece una vista previa pequeña, hecha con

@@ -12,7 +12,62 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Long-running commands (package upgrades, builds) are allowed; Esc stops them.
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// A command run by the shell: bash, or PowerShell on Windows (`pwsh` if it is
+/// installed, else the `powershell` every Windows has). With `merge`, errors go
+/// through the same pipe as the output, so both come in the order they were
+/// written, as in a terminal.
+pub fn command(script: &str, merge: bool) -> tokio::process::Command {
+    if cfg!(windows) {
+        // UTF-8 out, so accents survive. The exit code: the last program's, or 1 if
+        // a PowerShell command failed.
+        let mut ps = String::from(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+             $OutputEncoding = [Console]::OutputEncoding\n\
+             $ProgressPreference = 'SilentlyContinue'\n\
+             $Error.Clear()\n& {\n",
+        );
+        ps.push_str(script);
+        ps.push_str(if merge { "\n} 2>&1 | ForEach-Object { \"$_\" }\n" } else { "\n}\n" });
+        // Windows PowerShell also counts what programs write to stderr as errors.
+        ps.push_str(
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }\n\
+             if ($Error | Where-Object { \"$($_.FullyQualifiedErrorId)\" -notlike 'NativeCommandError*' }) { exit 1 }\n",
+        );
+        let mut cmd = tokio::process::Command::new(powershell());
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded(&ps)]);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-c").arg(if merge { format!("exec 2>&1\n{script}") } else { script.to_string() });
+        cmd
+    }
+}
+
+/// A PowerShell script for `-EncodedCommand`: UTF-16 in base64, so there are no
+/// quoting rules to get wrong.
+pub fn encoded(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    crate::clipboard::base64(&utf16)
+}
+
+/// `pwsh` (PowerShell 7) if it is on the PATH, else Windows PowerShell.
+pub fn powershell() -> &'static str {
+    static NAME: OnceLock<&str> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file());
+        if found { "pwsh" } else { "powershell" }
+    })
+}
+
+/// What runs commands, for messages: "bash" or "PowerShell".
+pub const NAME: &str = if cfg!(windows) { "PowerShell" } else { "bash" };
+
+/// `sudo` with a password is for Linux and macOS; on Windows `sudo …` runs as typed.
 pub fn uses_sudo(cmd: &str) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(^|[\s;&|(`$])sudo(\s|$)").unwrap()).is_match(cmd)
 }
@@ -37,6 +92,12 @@ struct AskPass {
 }
 
 impl AskPass {
+    #[cfg(not(unix))]
+    fn new(_password: &str) -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(unix)]
     fn new(password: &str) -> std::io::Result<Self> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -103,7 +164,7 @@ pub struct Outcome {
     pub timed_out: bool,
 }
 
-/// Run `command` with bash in `cwd`, calling `on_chunk` with output as it arrives.
+/// Run `command` with bash (PowerShell on Windows) in `cwd`, calling `on_chunk` with output as it arrives.
 pub async fn run(
     command: &str,
     cwd: &Path,
@@ -123,19 +184,15 @@ pub async fn run(
         },
         None => None,
     };
-    // Errors through the same pipe as the output, so both come in the order they
-    // were written, as in a terminal.
-    let mut script = String::from("exec 2>&1\n");
+    let mut script = String::new();
     if askpass.is_some() {
         // Every `sudo` in the command asks the helper instead of a terminal.
         script.push_str("sudo() { command sudo -A \"$@\"; }\n");
     }
     script.push_str(command);
 
-    let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg("-c")
-        .arg(&script)
-        .current_dir(cwd)
+    let mut cmd = self::command(&script, true);
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -150,7 +207,7 @@ pub async fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Outcome { output: format!("no se pudo ejecutar bash: {e}"), code: None, timed_out: false };
+            return Outcome { output: format!("no se pudo ejecutar {NAME}: {e}"), code: None, timed_out: false };
         }
     };
     let mut out = child.stdout.take().expect("stdout");
@@ -195,6 +252,7 @@ pub async fn run(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn detects_sudo() {
         assert!(uses_sudo("sudo pacman -Syu"));
@@ -210,6 +268,7 @@ mod tests {
         assert_eq!(clean("10%\r50%\r100%\nfin"), "100%\nfin");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn runs_and_streams() {
         let chunks = std::sync::Mutex::new(String::new());
@@ -222,6 +281,7 @@ mod tests {
         assert!(chunks.lock().unwrap().contains("hola"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_keeps_its_order() {
         let cmd = "for i in $(seq 1 200); do echo o$i; echo e$i >&2; done";
@@ -230,6 +290,34 @@ mod tests {
         assert_eq!(o.output.lines().collect::<Vec<_>>(), want);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_runs_in_order() {
+        let tmp = std::env::temp_dir();
+        assert!(!uses_sudo("sudo winget upgrade"), "on Windows sudo runs as typed");
+        let chunks = std::sync::Mutex::new(String::new());
+        let o = run("Write-Output 'mañana ✓'; cmd /c \"echo error 1>&2\"; cmd /c exit 3", &tmp, None, |c| {
+            chunks.lock().unwrap().push_str(&c)
+        })
+        .await;
+        assert_eq!(o.code, Some(3), "{}", o.output);
+        assert!(o.output.contains("mañana ✓") && o.output.contains("error"), "{}", o.output);
+        assert!(chunks.lock().unwrap().contains("mañana"));
+
+        // Errors and output in the order they were written.
+        let cmd = "foreach ($i in 1..30) { \"o$i\"; cmd /c \"echo e$i 1>&2\" }";
+        let o = run(cmd, &tmp, None, |_| {}).await;
+        let want: Vec<String> = (1..=30).flat_map(|i| [format!("o{i}"), format!("e{i}")]).collect();
+        assert_eq!(o.output.lines().map(str::trim).collect::<Vec<_>>(), want);
+        assert_eq!(o.code, Some(0), "text in stderr alone is not a failure");
+
+        // A PowerShell error fails; `exit` gives its code.
+        assert_eq!(run("Get-Item no-existe-esto", &tmp, None, |_| {}).await.code, Some(1));
+        assert_eq!(run("exit 4", &tmp, None, |_| {}).await.code, Some(4));
+        assert_eq!(run("$x = 1", &tmp, None, |_| {}).await.code, Some(0));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn askpass_helper_works_and_is_removed() {
         // Use a fake `sudo` that runs the askpass program, as `sudo -A` would.

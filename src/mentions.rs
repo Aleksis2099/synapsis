@@ -18,6 +18,10 @@ pub fn scan(root: &Path) -> Vec<String> {
             continue;
         }
         let mut s = rel.to_string_lossy().to_string();
+        // With `/` on Windows too, as you type it (Windows takes it as well).
+        if cfg!(windows) {
+            s = s.replace('\\', "/");
+        }
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             s.push('/');
         }

@@ -1500,12 +1500,7 @@ impl App {
         } else {
             self.cwd.join(target)
         };
-        // On Windows without the `\\?\` that canonicalize adds: cmd can't work there.
-        let real = path.canonicalize().map(|p| match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-            Some(s) if cfg!(windows) && !s.starts_with("UNC") => PathBuf::from(s),
-            _ => p,
-        });
-        match real {
+        match real_path(&path) {
             Ok(p) if p.is_dir() => {
                 self.cwd = p;
                 let _ = std::env::set_current_dir(&self.cwd);
@@ -2519,6 +2514,16 @@ pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
     Ok(())
 }
 
+/// The full path of a folder, without `..` or links. On Windows without the
+/// `\\?\` that canonicalize adds: cmd can't work in such a folder.
+fn real_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let p = path.canonicalize()?;
+    Ok(match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if cfg!(windows) && !s.starts_with("UNC") => PathBuf::from(s),
+        _ => p,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3157,36 +3162,44 @@ mod tests {
 
     #[tokio::test]
     async fn each_chat_has_its_folder() {
+        let base = std::env::temp_dir().join(format!("synapsis-dirs-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("bin")).unwrap();
+        let usr = real_path(&base).unwrap();
+        let bin = usr.join("bin");
+        let (usr_s, bin_s) = (usr.to_str().unwrap(), bin.to_str().unwrap());
         let mut app = app_with_chats(&["viejo", "borrado"]);
-        app.change_dir("/usr");
-        assert_eq!(app.cur().cwd, "/usr");
+        app.change_dir(usr_s);
+        assert_eq!(app.cur().cwd, usr_s);
         app.cur_mut().push(Message::user("en usr"));
         // A new chat starts where you are, and keeps its own folder after that.
         app.new_session();
-        assert_eq!(app.cur().cwd, "/usr");
-        app.change_dir("/usr/bin");
+        assert_eq!(app.cur().cwd, usr_s);
+        app.change_dir("bin");
+        assert_eq!(app.cwd, bin);
         app.select(1);
-        assert_eq!((app.cwd.to_str().unwrap(), app.cur().title.as_str()), ("/usr", "en usr"));
+        assert_eq!((app.cwd.to_str().unwrap(), app.cur().title.as_str()), (usr_s, "en usr"));
         app.select(0);
-        assert_eq!(app.cwd, PathBuf::from("/usr/bin"));
+        assert_eq!(app.cwd, bin);
         // Chats from older versions have none: stay, and take this one when used.
         app.select(2);
-        assert_eq!((app.cwd.to_str().unwrap(), app.cur().cwd.as_str()), ("/usr/bin", ""));
+        assert_eq!((app.cwd.to_str().unwrap(), app.cur().cwd.as_str()), (bin_s, ""));
         app.input.set_text("hola");
         app.send();
         app.stop(app.current);
-        assert_eq!(app.cur().cwd, "/usr/bin");
+        assert_eq!(app.cur().cwd, bin_s);
         // A folder that is gone is reported, and the current one is used.
         app.sessions[3].cwd = "/no/existe".into();
         app.select(3);
-        assert_eq!(app.cwd, PathBuf::from("/usr/bin"));
+        assert_eq!(app.cwd, bin);
         assert!(app.status_text().is_some_and(|(t, err)| err && t.contains("/no/existe")));
         // Deleting a chat lands in the folder of the next one.
-        let usr = app.sessions.iter().position(|s| s.cwd == "/usr").unwrap();
+        let at = app.sessions.iter().position(|s| s.cwd == usr_s).unwrap();
         app.sessions.truncate(4);
-        app.sessions.swap(usr, 2);
+        app.sessions.swap(at, 2);
         app.delete_session(3);
-        assert_eq!((app.cur().cwd.as_str(), app.cwd.to_str().unwrap()), ("/usr", "/usr"));
+        assert_eq!((app.cur().cwd.as_str(), app.cwd.to_str().unwrap()), (usr_s, usr_s));
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

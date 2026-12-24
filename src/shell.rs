@@ -123,7 +123,9 @@ pub async fn run(
         },
         None => None,
     };
-    let mut script = String::new();
+    // Errors through the same pipe as the output, so both come in the order they
+    // were written, as in a terminal.
+    let mut script = String::from("exec 2>&1\n");
     if askpass.is_some() {
         // Every `sudo` in the command asks the helper instead of a terminal.
         script.push_str("sudo() { command sudo -A \"$@\"; }\n");
@@ -218,6 +220,14 @@ mod tests {
         assert_eq!(o.code, Some(3));
         assert!(o.output.contains("hola") && o.output.contains("error"));
         assert!(chunks.lock().unwrap().contains("hola"));
+    }
+
+    #[tokio::test]
+    async fn output_keeps_its_order() {
+        let cmd = "for i in $(seq 1 200); do echo o$i; echo e$i >&2; done";
+        let o = run(cmd, Path::new("/tmp"), None, |_| {}).await;
+        let want: Vec<String> = (1..=200).flat_map(|i| [format!("o{i}"), format!("e{i}")]).collect();
+        assert_eq!(o.output.lines().collect::<Vec<_>>(), want);
     }
 
     #[tokio::test]

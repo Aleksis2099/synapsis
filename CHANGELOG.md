@@ -8,6 +8,8 @@
   en lugar de la primera frase. Se apaga con `auto_title = false` en `config.toml`.
 - `/title` (o `/titulo`) sugiere un nombre nuevo según todo el chat; se acepta o se cambia en el
   cuadro de renombrar, y nunca se aplica sin preguntar.
+- Corregido: en `!comando`, la salida y los mensajes de error se mezclaban a veces en otro orden;
+  ahora salen en el orden real, como en la terminal.
 
 ## 0.8.0 — 2026-12-19
 

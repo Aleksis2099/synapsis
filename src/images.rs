@@ -454,10 +454,22 @@ mod live {
             let script = format!("set the clipboard to ({what} \"{}\"{})", png.display(), if what == "read" { " as «class PNGf»" } else { "" });
             assert!(run("osascript", &["-e", &script]).is_some(), "{script}");
         };
+        // What the clipboard holds, for the message when a check fails.
+        let got = |c: &Clip| {
+            let info = run("osascript", &["-e", "clipboard info"]).unwrap_or_default();
+            let c = match c {
+                Clip::Image(b) => format!("imagen de {} bytes", b.len()),
+                Clip::Text(t) => format!("texto {t:?}"),
+                Clip::Empty => "nada".into(),
+            };
+            format!("{c}; clipboard info: {}", String::from_utf8_lossy(&info).trim())
+        };
         set("read");
-        assert!(matches!(read_clipboard(), Clip::Image(b) if b == std::fs::read(&png).unwrap()), "image");
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Image(b) if *b == std::fs::read(&png).unwrap()), "image: {}", got(&c));
         set("POSIX file");
-        assert!(matches!(read_clipboard(), Clip::Text(t) if t.ends_with("synapsis-clip.png")), "file");
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Text(t) if t.ends_with("synapsis-clip.png")), "file: {}", got(&c));
         // `copy` itself is replaced in tests: do what it does.
         let mut child = std::process::Command::new("pbcopy")
             .envs(crate::clipboard::UTF8)
@@ -466,7 +478,8 @@ mod live {
             .unwrap();
         std::io::Write::write_all(&mut child.stdin.take().unwrap(), "mañana ✓".as_bytes()).unwrap();
         child.wait().unwrap();
-        assert!(matches!(read_clipboard(), Clip::Text(t) if t == "mañana ✓"), "text");
+        let c = read_clipboard();
+        assert!(matches!(&c, Clip::Text(t) if t == "mañana ✓"), "text: {}", got(&c));
     }
 
     /// Needs an image in the clipboard: wl-copy < foto.png

@@ -27,7 +27,7 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Chat => "Chat",
-            Mode::Agent => "Agente",
+            Mode::Agent => crate::lang::t("Agente", "Agent"),
         }
     }
     pub fn toggle(self) -> Self {
@@ -252,6 +252,102 @@ base_url = "https://api.mistral.ai/v1"
 api_key_env = "MISTRAL_API_KEY"
 "#;
 
+/// The same configuration, with its comments in English.
+pub const DEFAULT_CONFIG_EN: &str = r#"# synapsis configuration
+# Created automatically the first time. Edit it and restart synapsis.
+
+# Provider and model a new chat starts with (empty = the last one used
+# or the first model available).
+default_provider = ""
+default_model = ""
+# "chat" or "agent"
+default_mode = "chat"
+
+# System prompt for chat mode (empty = none).
+system_prompt = ""
+# Extra instructions added to the agent mode prompt.
+agent_prompt = ""
+# Most steps (calls to the model) per turn in agent mode.
+max_agent_steps = 60
+# After the first answer, the model names the chat (one more short request).
+# With false the first sentence stays; /title suggests a name whenever you want.
+auto_title = true
+
+# Web search with /web (local SearXNG). If it doesn't answer, start_command runs.
+[web]
+searxng = "http://127.0.0.1:8888"
+start_command = "systemctl --user start searxng"
+# Pages that need JavaScript: a program that reads them and prints their text (see README).
+# fetch_command = "obscura fetch --dump markdown --timeout 20 --quiet {url}"
+
+# ── Providers ────────────────────────────────────────────────────────────────
+# kind = "openai"    → any OpenAI-compatible API (/chat/completions)
+# kind = "anthropic" → Claude's API (/v1/messages)
+# kind = "ollama"    → Ollama's own API (/api/chat)
+#
+# api_key_env = environment variable with the key (recommended);
+# api_key     = the key written here (avoid it if you share the file).
+# models      = fixed list of models; also asked of the API if fetch_models = true.
+# context     = how many tokens fit in its models' context, for the indicator at the
+#               bottom, when the API doesn't say it (Anthropic and OpenRouter do).
+
+[[providers]]
+name = "ollama"
+kind = "ollama"
+base_url = "http://localhost:11434"
+num_ctx = 32768
+
+[[providers]]
+name = "lmstudio"
+kind = "openai"
+base_url = "http://localhost:1234/v1"
+
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+fetch_models = false
+# thinking = "adaptive"   # "off" for older models that don't support it
+# effort = "medium"       # low | medium | high | xhigh | max
+
+[[providers]]
+name = "openai"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[[providers]]
+name = "openrouter"
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[providers]]
+name = "gemini"
+kind = "openai"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+
+[[providers]]
+name = "groq"
+kind = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+
+[[providers]]
+name = "deepseek"
+kind = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[[providers]]
+name = "mistral"
+kind = "openai"
+base_url = "https://api.mistral.ai/v1"
+api_key_env = "MISTRAL_API_KEY"
+"#;
+
 /// `~/.config` or `~/.local/share`. On macOS and Windows too, where `dirs` answers
 /// with `~/Library/Application Support` or `%APPDATA%`: the same paths
 /// everywhere, as in the docs.
@@ -305,11 +401,11 @@ impl Config {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).ok();
             }
-            std::fs::write(&path, DEFAULT_CONFIG)
-                .with_context(|| format!("no se pudo crear {}", path.display()))?;
+            std::fs::write(&path, crate::lang::t(DEFAULT_CONFIG, DEFAULT_CONFIG_EN))
+                .with_context(|| crate::tr!("no se pudo crear {}", "could not create {}", path.display()))?;
         }
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("no se pudo leer {}", path.display()))?;
+            .with_context(|| crate::tr!("no se pudo leer {}", "could not read {}", path.display()))?;
         let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("error en {}", path.display()))?;
         cfg.path = path;
@@ -329,14 +425,14 @@ impl Config {
     pub fn save_provider(&self, p: &ProviderConfig) -> Result<()> {
         use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
         let text = std::fs::read_to_string(&self.path).unwrap_or_default();
-        let mut doc: DocumentMut = text.parse().context("config.toml no es TOML válido")?;
+        let mut doc: DocumentMut = text.parse().context(crate::lang::t("config.toml no es TOML válido", "config.toml is not valid TOML"))?;
         let kind = format!("{:?}", p.kind).to_lowercase();
         if !doc.contains_key("providers") {
             doc.insert("providers", Item::ArrayOfTables(ArrayOfTables::new()));
         }
         let arr = doc["providers"]
             .as_array_of_tables_mut()
-            .context("`providers` en config.toml no es una lista [[providers]]")?;
+            .context(crate::lang::t("`providers` en config.toml no es una lista [[providers]]", "`providers` in config.toml is not a [[providers]] list"))?;
         if let Some(t) = arr.iter_mut().find(|t| t.get("name").and_then(|v| v.as_str()) == Some(&p.name)) {
             t["kind"] = value(kind);
             t["base_url"] = value(p.base_url.clone());
@@ -364,7 +460,7 @@ impl Config {
             arr.push(t);
         }
         std::fs::write(&self.path, doc.to_string())
-            .with_context(|| format!("no se pudo escribir {}", self.path.display()))?;
+            .with_context(|| crate::tr!("no se pudo escribir {}", "could not write {}", self.path.display()))?;
         Ok(())
     }
 }
@@ -398,7 +494,7 @@ impl Auth {
         // Only you can read it. On Windows your user folder already is private.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut f = open.open(&path).with_context(|| format!("no se pudo escribir {}", path.display()))?;
+        let mut f = open.open(&path).with_context(|| crate::tr!("no se pudo escribir {}", "could not write {}", path.display()))?;
         #[cfg(unix)]
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         f.write_all(serde_json::to_string_pretty(&keys)?.as_bytes())?;
@@ -426,6 +522,9 @@ pub struct State {
     /// Name in `theme::THEMES`.
     #[serde(default)]
     pub theme: String,
+    /// "es" or "en"; empty: the system's language.
+    #[serde(default)]
+    pub language: String,
 }
 
 impl State {

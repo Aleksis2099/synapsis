@@ -10,6 +10,8 @@ use ratatui::widgets::{
 use serde_json::Value;
 
 use crate::agent::Approval;
+use crate::lang::t;
+use crate::tr;
 use crate::app::{App, EntryKind, Hit, Modal, Picker, RenameTarget, Row, SelArea, Selection, SlashKind};
 use crate::connect::{self, Field, KeyNeed, PRESETS, Step};
 use crate::config::Auth;
@@ -175,7 +177,7 @@ fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
     }
     bar.text("│ ", fg(FAINT));
     let model = if s.model.is_empty() {
-        " elegir modelo ▾ ".to_string()
+        t(" elegir modelo ▾ ", " choose model ▾ ").to_string()
     } else {
         format!(" {} › {} ▾ ", s.provider, s.model)
     };
@@ -190,7 +192,7 @@ fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
             right.button(app, format!(" {} {} ⇥ ", agent_icon(m), m.label()), bold(agent_color(m)), Hit::CycleAgentMode);
             right.text(" ", Style::default());
         }
-        right.button(app, " ? ayuda ", fg(DIM), Hit::Help);
+        right.button(app, t(" ? ayuda ", " ? help "), fg(DIM), Hit::Help);
         right
     };
     let rw = build_right(area).width();
@@ -246,7 +248,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let btn = Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 };
     let st = if hovered(app, btn) { bold(GREEN).bg(HOVER) } else { bold(GREEN) };
-    f.render_widget(Paragraph::new(Line::from(Span::styled(" ＋ Nuevo chat", st))).style(st), btn);
+    f.render_widget(Paragraph::new(Line::from(Span::styled(t(" ＋ Nuevo chat", " ＋ New chat"), st))).style(st), btn);
     app.hits.push((btn, Hit::NewSession));
     let header = Rect { y: inner.y + 1, height: 1, ..btn };
     f.render_widget(
@@ -390,9 +392,10 @@ fn header(r: &mut Rendered, g: &[Span<'static>], label: Vec<Span<'static>>, copy
     if let Some(text) = copy.filter(|t| !t.trim().is_empty()) {
         l.push(Span::raw("  "));
         let x = spans_w(&l);
-        l.push(Span::styled("⧉ copiar", fg(FAINT)));
+        let copy = t("⧉ copiar", "⧉ copy");
+        l.push(Span::styled(copy, fg(FAINT)));
         r.push(Line::from(l));
-        r.hit_last(x, 8, Hit::Copy(text.to_string()));
+        r.hit_last(x, str_w(copy), Hit::Copy(text.to_string()));
     } else {
         r.push(Line::from(l));
     }
@@ -415,20 +418,27 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
     match m.role {
         Role::User if m.summary => {
             let g = gutter(CYAN);
-            let label = if expanded { "▾ Resumen (clic para ocultar)" } else { "▸ Resumen del chat (clic para ver)" };
+            let label = if expanded {
+                t("▾ Resumen (clic para ocultar)", "▾ Summary (click to hide)")
+            } else {
+                t("▸ Resumen del chat (clic para ver)", "▸ Chat summary (click to show)")
+            };
             header(&mut r, &g, vec![Span::styled(label, bold(CYAN))], Some(&m.content));
             r.hit_last(spans_w(&g), str_w(label), Hit::ToggleExpand(idx));
             if expanded {
                 markdown::render(m.content.trim(), width, &g, fg(FG), &mut r);
             }
             let mut l = g.clone();
-            l.push(Span::styled("El modelo recuerda desde aquí. Lo anterior sigue en pantalla.", italic(DIM)));
+            l.push(Span::styled(
+                t("El modelo recuerda desde aquí. Lo anterior sigue en pantalla.", "The model remembers from here on. What came before stays on screen."),
+                italic(DIM),
+            ));
             r.push(Line::from(l));
             r.push(Line::default());
         }
         Role::User => {
             let g = gutter(BLUE);
-            let mut label = vec![Span::styled("Tú", bold(BLUE))];
+            let mut label = vec![Span::styled(t("Tú", "You"), bold(BLUE))];
             if m.plan == Some(true) {
                 label.push(Span::styled("  ≡ plan", bold(CYAN)));
             }
@@ -441,14 +451,14 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             let n = m.files.iter().filter(|f| !crate::images::is_image_path(std::path::Path::new(f))).count();
             if n > 0 {
                 label.push(Span::styled(
-                    format!("  @ {n} {}", if n == 1 { "archivo" } else { "archivos" }),
+                    format!("  @ {n} {}", if n == 1 { t("archivo", "file") } else { t("archivos", "files") }),
                     bold(GREEN),
                 ));
             }
             if !m.images.is_empty() {
                 let n = m.images.len();
                 label.push(Span::styled(
-                    format!("  ▣ {n} {}", if n == 1 { "imagen" } else { "imágenes" }),
+                    format!("  ▣ {n} {}", if n == 1 { t("imagen", "image") } else { t("imágenes", "images") }),
                     bold(YELLOW),
                 ));
             }
@@ -471,19 +481,20 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
                     r.hit_last(x, w, Hit::OpenImage(path.clone()));
                 }
                 let mut l = g.clone();
-                l.push(Span::styled(format!("▣ Imagen #{} ", i + 1), fg(YELLOW)));
+                l.push(Span::styled(tr!("▣ Imagen #{} ", "▣ Image #{} ", i + 1), fg(YELLOW)));
                 l.push(Span::styled(format!("· {} ", crate::images::size_label(path)), fg(DIM)));
                 let x = spans_w(&l);
-                l.push(Span::styled("abrir", fg(FAINT)));
+                let open = t("abrir", "open");
+                l.push(Span::styled(open, fg(FAINT)));
                 r.push(Line::from(l));
-                r.hit_last(x, 5, Hit::OpenImage(path.clone()));
+                r.hit_last(x, str_w(open), Hit::OpenImage(path.clone()));
             }
             r.push(Line::default());
         }
         Role::Assistant => {
             let g = gutter(PURPLE);
             if !cont {
-                let model = m.model.clone().unwrap_or_else(|| "asistente".into());
+                let model = m.model.clone().unwrap_or_else(|| t("asistente", "assistant").into());
                 header(
                     &mut r,
                     &g,
@@ -494,9 +505,9 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             if !m.reasoning.trim().is_empty() {
                 let n = m.reasoning.trim().lines().count();
                 let label = if expanded {
-                    "▾ Pensamiento (clic para ocultar)".to_string()
+                    t("▾ Pensamiento (clic para ocultar)", "▾ Thinking (click to hide)").to_string()
                 } else {
-                    format!("▸ Pensamiento · {n} líneas (clic para ver)")
+                    tr!("▸ Pensamiento · {n} líneas (clic para ver)", "▸ Thinking · {n} lines (click to show)")
                 };
                 let mut l = g.clone();
                 let x = spans_w(&l);
@@ -527,7 +538,7 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             let limit = if expanded { 400 } else { 3 };
             if lines.is_empty() {
                 let mut l = g.clone();
-                l.push(Span::styled("  ↳ (sin salida)", st));
+                l.push(Span::styled(t("  ↳ (sin salida)", "  ↳ (no output)"), st));
                 r.push(Line::from(l));
             }
             let body_w = width.saturating_sub(6);
@@ -546,11 +557,11 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             }
             if lines.len() > 3 {
                 let label = if expanded && lines.len() <= limit {
-                    "▴ ocultar".to_string()
+                    t("▴ ocultar", "▴ hide").to_string()
                 } else if expanded {
-                    format!("… {} líneas más · ▴ ocultar", lines.len() - limit)
+                    tr!("… {} líneas más · ▴ ocultar", "… {} more lines · ▴ hide", lines.len() - limit)
                 } else {
-                    format!("… +{} líneas (clic para ver)", lines.len() - limit)
+                    tr!("… +{} líneas (clic para ver)", "… +{} lines (click to show)", lines.len() - limit)
                 };
                 let mut l = g.clone();
                 l.push(Span::raw("    "));
@@ -576,9 +587,9 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             );
             output_lines(&mut r, &g, &m.content, expanded, 12, idx, fg(FG), width);
             let (label, st) = match m.exit_code {
-                Some(0) => ("✓ terminado".to_string(), fg(GREEN)),
-                Some(c) => (format!("✖ código de salida {c}"), fg(RED)),
-                None => ("■ detenido".to_string(), fg(YELLOW)),
+                Some(0) => (t("✓ terminado", "✓ done").to_string(), fg(GREEN)),
+                Some(c) => (tr!("✖ código de salida {c}", "✖ exit code {c}"), fg(RED)),
+                None => (t("■ detenido", "■ stopped").to_string(), fg(YELLOW)),
             };
             let mut l = g.clone();
             l.push(Span::styled(label, st));
@@ -616,13 +627,15 @@ fn tag_spans(line: &str, tags: &[String]) -> Vec<Span<'static>> {
         let tagged = word
             .strip_prefix('@')
             .is_some_and(|w| tags.iter().any(|t| w == t || w.trim_end_matches([',', ';', ':', ')', '!', '?', '.']) == t));
-        let image = word.starts_with('#') && word.trim_end_matches([',', '.', ':', ';']).ends_with(']') && plain.ends_with("[Imagen ");
-        if image {
-            plain.truncate(plain.len() - "[Imagen ".len());
+        // `[Imagen #1]`, or `[Image #1]` when written in English.
+        let opener = ["[Imagen ", "[Image "].into_iter().find(|o| plain.ends_with(o));
+        let image = word.starts_with('#') && word.trim_end_matches([',', '.', ':', ';']).ends_with(']');
+        if let Some(opener) = opener.filter(|_| image) {
+            plain.truncate(plain.len() - opener.len());
             if !plain.is_empty() {
                 out.push(Span::styled(std::mem::take(&mut plain), fg(FG)));
             }
-            out.push(Span::styled(format!("[Imagen {word}"), bold(YELLOW)));
+            out.push(Span::styled(format!("{opener}{word}"), bold(YELLOW)));
         } else if tagged {
             if !plain.is_empty() {
                 out.push(Span::styled(std::mem::take(&mut plain), fg(FG)));
@@ -661,7 +674,7 @@ fn output_lines(
     let lines: Vec<&str> = text.trim_end().lines().collect();
     if lines.is_empty() {
         let mut l = g.to_vec();
-        l.push(Span::styled("(sin salida)", italic(DIM)));
+        l.push(Span::styled(t("(sin salida)", "(no output)"), italic(DIM)));
         r.push(Line::from(l));
         return;
     }
@@ -680,11 +693,11 @@ fn output_lines(
     }
     if lines.len() > limit {
         let label = if expanded && lines.len() <= shown {
-            "▴ ocultar".to_string()
+            t("▴ ocultar", "▴ hide").to_string()
         } else if expanded {
-            format!("… {} líneas más · ▴ ocultar", lines.len() - shown)
+            tr!("… {} líneas más · ▴ ocultar", "… {} more lines · ▴ hide", lines.len() - shown)
         } else {
-            format!("… +{} líneas (clic para ver todo)", lines.len() - shown)
+            tr!("… +{} líneas (clic para ver todo)", "… +{} lines (click to show all)", lines.len() - shown)
         };
         let mut l = g.to_vec();
         let x = spans_w(&l);
@@ -719,7 +732,7 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         let skip = lines.len().saturating_sub(20);
         if skip > 0 {
             let mut l = g.clone();
-            l.push(Span::styled(format!("… {skip} líneas anteriores"), italic(FAINT)));
+            l.push(Span::styled(tr!("… {skip} líneas anteriores", "… {skip} earlier lines"), italic(FAINT)));
             r.push(Line::from(l));
         }
         for line in &lines[skip..] {
@@ -728,7 +741,7 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
             r.push(Line::from(l));
         }
         let mut l = g.clone();
-        l.push(Span::styled(format!("{spin} ejecutando… (Esc para detener)"), italic(DIM)));
+        l.push(Span::styled(tr!("{spin} ejecutando… (Esc para detener)", "{spin} running… (Esc to stop)"), italic(DIM)));
         r.push(Line::from(l));
         return Some(r);
     }
@@ -748,7 +761,7 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
     }
     if !st.reasoning.trim().is_empty() && st.text.is_empty() {
         let mut l = g.clone();
-        l.push(Span::styled(format!("{spin} Pensando…"), italic(DIM)));
+        l.push(Span::styled(tr!("{spin} Pensando…", "{spin} Thinking…"), italic(DIM)));
         r.push(Line::from(l));
         let tail: Vec<&str> = st.reasoning.trim().lines().rev().take(3).collect();
         for line in tail.into_iter().rev() {
@@ -767,7 +780,7 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         l.push(Span::styled("⚙ ", fg(YELLOW)));
         l.push(Span::styled(name.clone(), bold(YELLOW)));
         l.push(Span::styled(
-            format!("  {spin} preparando… {:.1} KB", *bytes as f64 / 1024.0),
+            tr!("  {spin} preparando… {:.1} KB", "  {spin} preparing… {:.1} KB", *bytes as f64 / 1024.0),
             fg(DIM),
         ));
         r.push(Line::from(l));
@@ -775,13 +788,13 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
     if let Some(call) = &st.running {
         tool_call_line(&mut r, &g, &call.name, &call.arguments, width);
         let mut l = g.clone();
-        l.push(Span::styled(format!("  {spin} ejecutando…"), fg(YELLOW)));
+        l.push(Span::styled(tr!("  {spin} ejecutando…", "  {spin} running…"), fg(YELLOW)));
         r.push(Line::from(l));
     }
     if let Some(p) = &s.rt.approval {
         tool_call_line(&mut r, &g, &p.call.name, &p.call.arguments, width);
         let mut l = g.clone();
-        l.push(Span::styled("  ⏸ esperando tu aprobación…", bold(ORANGE)));
+        l.push(Span::styled(t("  ⏸ esperando tu aprobación…", "  ⏸ waiting for your approval…"), bold(ORANGE)));
         r.push(Line::from(l));
     }
     if st.text.is_empty()
@@ -791,7 +804,7 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         && s.rt.approval.is_none()
     {
         let mut l = g.clone();
-        l.push(Span::styled(format!("{spin} pensando…"), italic(DIM)));
+        l.push(Span::styled(tr!("{spin} pensando…", "{spin} thinking…"), italic(DIM)));
         r.push(Line::from(l));
     }
     Some(r)
@@ -804,7 +817,7 @@ fn draw_welcome(f: &mut Frame, app: &mut App, area: Rect) {
         "▄▄█  █  █ ▀█ █▀█ █▀▀ ▄▄█ █ ▄▄█",
     ];
     let model = if s.model.is_empty() {
-        "elige un modelo ▾".to_string()
+        t("elige un modelo ▾", "choose a model ▾").to_string()
     } else {
         format!("{} › {} ▾", s.provider, s.model)
     };
@@ -812,18 +825,18 @@ fn draw_welcome(f: &mut Frame, app: &mut App, area: Rect) {
     for l in logo {
         lines.push((Line::from(Span::styled(l, bold(PURPLE))), None));
     }
-    lines.push((Line::from(Span::styled("Chat y agentes de IA en tu terminal", fg(DIM))), None));
+    lines.push((Line::from(Span::styled(t("Chat y agentes de IA en tu terminal", "AI chat and agents in your terminal"), fg(DIM))), None));
     lines.push((Line::default(), None));
     lines.push((
-        Line::from(vec![Span::styled("Modelo  ", fg(DIM)), Span::styled(model, fg(CYAN))]),
+        Line::from(vec![Span::styled(t("Modelo  ", "Model   "), fg(DIM)), Span::styled(model, fg(CYAN))]),
         Some(Hit::OpenPicker),
     ));
     let mode_st = if s.mode == Mode::Agent { bold(PURPLE) } else { bold(BLUE) };
     lines.push((
         Line::from(vec![
-            Span::styled("Modo    ", fg(DIM)),
+            Span::styled(t("Modo    ", "Mode    "), fg(DIM)),
             Span::styled(s.mode.label(), mode_st),
-            Span::styled("  (Shift+Tab para cambiar)", fg(FAINT)),
+            Span::styled(t("  (Shift+Tab para cambiar)", "  (Shift+Tab to change)"), fg(FAINT)),
         ]),
         Some(Hit::SetMode(s.mode.toggle())),
     ));
@@ -831,28 +844,28 @@ fn draw_welcome(f: &mut Frame, app: &mut App, area: Rect) {
         let m = s.agent_mode();
         lines.push((
             Line::from(vec![
-                Span::styled("Permiso ", fg(DIM)),
+                Span::styled(t("Permiso ", "Access  "), fg(DIM)),
                 Span::styled(m.label(), bold(agent_color(m))),
-                Span::styled("  (Tab para cambiar)", fg(FAINT)),
+                Span::styled(t("  (Tab para cambiar)", "  (Tab to change)"), fg(FAINT)),
             ]),
             Some(Hit::CycleAgentMode),
         ));
     }
     lines.push((
         Line::from(vec![
-            Span::styled("Carpeta ", fg(DIM)),
+            Span::styled(t("Carpeta ", "Folder  "), fg(DIM)),
             Span::styled(short_path(&app.cwd), fg(FG)),
         ]),
         None,
     ));
     lines.push((Line::default(), None));
     for (k, d) in [
-        ("Enter", "enviar"),
-        ("Shift+Enter", "nueva línea"),
-        ("!comando", "ejecutar en la shell"),
-        ("Ctrl+P", "cambiar de modelo"),
-        ("Ctrl+N", "nuevo chat"),
-        ("F1", "todos los atajos"),
+        ("Enter", t("enviar", "send")),
+        ("Shift+Enter", t("nueva línea", "new line")),
+        (t("!comando", "!command"), t("ejecutar en la shell", "run in the shell")),
+        ("Ctrl+P", t("cambiar de modelo", "change model")),
+        ("Ctrl+N", t("nuevo chat", "new chat")),
+        ("F1", t("todos los atajos", "all shortcuts")),
     ] {
         lines.push((
             Line::from(vec![Span::styled(format!("{k:>12}  "), fg(BLUE)), Span::styled(d, fg(DIM))]),
@@ -984,7 +997,7 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
         );
         hits.push((Rect { x: bar.x.saturating_sub(1), width: 2, ..bar }, Hit::Scrollbar));
         if !s.rt.follow {
-            let label = " ↓ nuevo abajo · End ";
+            let label = t(" ↓ nuevo abajo · End ", " ↓ new below · End ");
             let w = str_w(label) as u16;
             let r = Rect {
                 x: area.x + area.width.saturating_sub(w + 3),
@@ -1101,8 +1114,8 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     app.input.ensure_visible(w, h);
     if app.input.is_empty() {
         let hint = match agent {
-            Some(m) => format!("Pide algo al agente… ({})", m.describe()),
-            None => "Escribe un mensaje…".into(),
+            Some(m) => tr!("Pide algo al agente… ({})", "Ask the agent… ({})", m.describe()),
+            None => t("Escribe un mensaje…", "Write a message…").into(),
         };
         f.render_widget(Paragraph::new(Span::styled(trunc(&hint, w), italic(FAINT))), text);
     } else {
@@ -1138,9 +1151,9 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Hints on the top border, button on the bottom border.
     let hint = if shell_mode {
-        " Enter ejecutar en la shell · el modelo verá la salida "
+        t(" Enter ejecutar en la shell · el modelo verá la salida ", " Enter run in the shell · the model will see the output ")
     } else {
-        " Enter enviar · ⇧Enter nueva línea · ! para la shell "
+        t(" Enter enviar · ⇧Enter nueva línea · ! para la shell ", " Enter send · ⇧Enter new line · ! for the shell ")
     };
     let hw = str_w(hint) as u16;
     if area.width > hw + title_w + 6 {
@@ -1148,10 +1161,10 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(Span::styled(hint, fg(FAINT))), r);
     }
     let (label, st, hit) = if busy {
-        (" ■ Detener (Esc) ", Style::default().fg(PANEL).bg(RED).add_modifier(Modifier::BOLD), Hit::Stop)
+        (t(" ■ Detener (Esc) ", " ■ Stop (Esc) "), Style::default().fg(PANEL).bg(RED).add_modifier(Modifier::BOLD), Hit::Stop)
     } else {
         (
-            if shell_mode { " ➤ Ejecutar " } else { " ➤ Enviar " },
+            if shell_mode { t(" ➤ Ejecutar ", " ➤ Run ") } else { t(" ➤ Enviar ", " ➤ Send ") },
             Style::default().fg(PANEL).bg(color).add_modifier(Modifier::BOLD),
             Hit::Send,
         )
@@ -1205,9 +1218,12 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         None => {
             let hint = if s.busy() {
-                " Esc detener · Ctrl+N otro chat mientras tanto · F1 ayuda"
+                t(" Esc detener · Ctrl+N otro chat mientras tanto · F1 ayuda", " Esc stop · Ctrl+N another chat meanwhile · F1 help")
             } else {
-                 " / comandos · ! shell · ⇧Tab chat/agente · Tab permisos · Ctrl+P modelo · Ctrl+N nuevo · F2 renombrar · F1 ayuda · Ctrl+Q salir"
+                t(
+                    " / comandos · ! shell · ⇧Tab chat/agente · Tab permisos · Ctrl+P modelo · Ctrl+N nuevo · F2 renombrar · F1 ayuda · Ctrl+Q salir",
+                    " / commands · ! shell · ⇧Tab chat/agent · Tab access · Ctrl+P model · Ctrl+N new · F2 rename · F1 help · Ctrl+Q quit",
+                )
             };
             Span::styled(trunc(hint, left_w), fg(DIM))
         }
@@ -1231,11 +1247,11 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
 pub fn context_label(used: u64, window: Option<u64>) -> (String, ratatui::style::Color) {
     match (used, window) {
         (0, None) => (String::new(), DIM),
-        (0, Some(w)) => (format!("contexto –/{}", fmt_tokens(w)), DIM),
-        (u, None) => (format!("contexto {}", fmt_tokens(u)), DIM),
+        (0, Some(w)) => (tr!("contexto –/{}", "context –/{}", fmt_tokens(w)), DIM),
+        (u, None) => (tr!("contexto {}", "context {}", fmt_tokens(u)), DIM),
         (u, Some(w)) => {
             let pct = u * 100 / w.max(1);
-            let label = format!("contexto {}/{} · {pct}%", fmt_tokens(u), fmt_tokens(w));
+            let label = tr!("contexto {}/{} · {pct}%", "context {}/{} · {pct}%", fmt_tokens(u), fmt_tokens(w));
             match pct {
                 95.. => (format!("{label} · /compact"), RED),
                 80.. => (format!("{label} · /compact"), YELLOW),
@@ -1270,7 +1286,7 @@ fn picker_frame(f: &mut Frame, app: &mut App, area: Rect, title: &str, hint: &st
         return None;
     }
     let search = Line::from(vec![
-        Span::styled(" Buscar: ", fg(DIM)),
+        Span::styled(t(" Buscar: ", " Search: "), fg(DIM)),
         Span::styled(filter.to_string(), bold(FG)),
         Span::styled("▏", fg(BLUE)),
     ]);
@@ -1297,8 +1313,8 @@ fn draw_theme(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.push((area, Hit::CloseModal));
     app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    let hint = Line::from(Span::styled(" ↑↓ ver · Enter guardar · Esc cancelar ", fg(DIM))).right_aligned();
-    let block = modal_block("Tema", BLUE).title_bottom(hint);
+    let hint = Line::from(Span::styled(t(" ↑↓ ver · Enter guardar · Esc cancelar ", " ↑↓ preview · Enter save · Esc cancel "), fg(DIM))).right_aligned();
+    let block = modal_block(t("Tema", "Theme"), BLUE).title_bottom(hint);
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     for (i, t) in THEMES.iter().enumerate().take(inner.height as usize) {
@@ -1306,7 +1322,7 @@ fn draw_theme(f: &mut Frame, app: &mut App, area: Rect) {
         let saved = i == index(&app.state.theme);
         let line = Line::from(vec![
             Span::styled(if saved { "  ● " } else { "    " }, fg(GREEN)),
-            Span::styled(t.name, fg(FG)),
+            Span::styled(if t.name == "Claro" { self::t("Claro", "Light") } else { t.name }, fg(FG)),
         ]);
         let bg = if i == app.theme { SEL } else if hovered(app, r) { HOVER } else { PANEL2 };
         f.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), r);
@@ -1319,14 +1335,14 @@ fn draw_resume(f: &mut Frame, app: &mut App, area: Rect) {
     let entries = app.resume_entries();
     let Modal::Resume(p) = &app.modal else { return };
     let filter = p.filter.clone();
-    let hint = "↑↓ mover · Enter continuar · Esc cerrar · escribe para buscar";
-    let Some(list) = picker_frame(f, app, area, "Continuar un chat", hint, &filter) else { return };
+    let hint = t("↑↓ mover · Enter continuar · Esc cerrar · escribe para buscar", "↑↓ move · Enter continue · Esc close · type to search");
+    let Some(list) = picker_frame(f, app, area, t("Continuar un chat", "Continue a chat"), hint, &filter) else { return };
     let h = list.height as usize;
     let Modal::Resume(p) = &mut app.modal else { return };
     picker_scroll(p, entries.len(), h);
     let (sel, scroll) = (p.sel, p.scroll);
     if entries.is_empty() {
-        f.render_widget(Paragraph::new(Span::styled("    Ningún chat coincide", italic(DIM))), list);
+        f.render_widget(Paragraph::new(Span::styled(t("    Ningún chat coincide", "    No chat matches"), italic(DIM))), list);
     }
     for (row, (pos, &i)) in entries.iter().enumerate().skip(scroll).take(h).enumerate() {
         let r = Rect { y: list.y + row as u16, height: 1, ..list };
@@ -1358,8 +1374,11 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
     let entries = app.picker_entries();
     let Modal::Picker(p) = &app.modal else { return };
     let filter = p.filter.clone();
-    let hint = "↑↓ mover · Enter elegir · Esc cerrar · Ctrl+R recargar · escribe proveedor/modelo para uno propio";
-    let Some(list) = picker_frame(f, app, area, "Elegir modelo", hint, &filter) else { return };
+    let hint = t(
+        "↑↓ mover · Enter elegir · Esc cerrar · Ctrl+R recargar · escribe proveedor/modelo para uno propio",
+        "↑↓ move · Enter choose · Esc close · Ctrl+R reload · type provider/model for your own",
+    );
+    let Some(list) = picker_frame(f, app, area, t("Elegir modelo", "Choose model"), hint, &filter) else { return };
     let h = list.height as usize;
     let Modal::Picker(p) = &mut app.modal else { return };
     picker_scroll(p, entries.len(), h);
@@ -1427,22 +1446,22 @@ fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
     let preview = tools::preview(&p.call.name, &p.args);
     let name = p.call.name.clone();
     let what = match name.as_str() {
-        tools::SHELL_TOOL => "ejecutar un comando",
-        "edit_file" => "editar un archivo",
-        "write_file" => "escribir un archivo",
-        _ => "usar una herramienta",
+        tools::SHELL_TOOL => t("ejecutar un comando", "run a command"),
+        "edit_file" => t("editar un archivo", "edit a file"),
+        "write_file" => t("escribir un archivo", "write a file"),
+        _ => t("usar una herramienta", "use a tool"),
     };
     let want_h = preview.len() as u16 + 7;
     let rect = centered(area, (area.width * 8 / 10).clamp(50, 110), want_h.clamp(9, area.height * 8 / 10));
     app.hits.push((area, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    let block = modal_block("⚠ Aprobación requerida", ORANGE);
+    let block = modal_block(t("⚠ Aprobación requerida", "⚠ Approval needed"), ORANGE);
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let w = inner.width.saturating_sub(2) as usize;
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!(" El agente quiere {what}: "), fg(FG)),
+            Span::styled(tr!(" El agente quiere {what}: ", " The agent wants to {what}: "), fg(FG)),
             Span::styled(name, bold(YELLOW)),
         ]),
         Line::default(),
@@ -1460,7 +1479,7 @@ fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
     }
     if preview.len() > shown {
         lines.push(Line::from(Span::styled(
-            format!(" … {} líneas más", preview.len() - shown),
+            tr!(" … {} líneas más", " … {} more lines", preview.len() - shown),
             italic(DIM),
         )));
     }
@@ -1472,9 +1491,9 @@ fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
         y,
         inner,
         &[
-            ("[ Permitir · y ]", GREEN, Hit::Approve(Approval::Allow)),
-            ("[ Permitir siempre · a ]", BLUE, Hit::Approve(Approval::AllowAlways)),
-            ("[ Denegar · n ]", RED, Hit::Approve(Approval::Deny)),
+            (t("[ Permitir · y ]", "[ Allow · y ]"), GREEN, Hit::Approve(Approval::Allow)),
+            (t("[ Permitir siempre · a ]", "[ Always allow · a ]"), BLUE, Hit::Approve(Approval::AllowAlways)),
+            (t("[ Denegar · n ]", "[ Deny · n ]"), RED, Hit::Approve(Approval::Deny)),
         ],
     );
 }
@@ -1485,14 +1504,14 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, idx: usize) {
     app.hits.push((area, Hit::CloseModal));
     app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    let block = modal_block("Borrar chat", RED);
+    let block = modal_block(t("Borrar chat", "Delete chat"), RED);
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let w = inner.width.saturating_sub(4) as usize;
     f.render_widget(
         Paragraph::new(vec![
             Line::default(),
-            Line::from(Span::styled(trunc(&format!("  ¿Borrar «{title}»?"), w + 2), fg(FG))),
+            Line::from(Span::styled(trunc(&tr!("  ¿Borrar «{title}»?", "  Delete “{title}”?"), w + 2), fg(FG))),
         ]),
         inner,
     );
@@ -1501,16 +1520,25 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, idx: usize) {
         app,
         inner.y + inner.height - 1,
         inner,
-        &[("[ Borrar · y ]", RED, Hit::ConfirmDelete(true)), ("[ Cancelar · n ]", DIM, Hit::ConfirmDelete(false))],
+        &[
+            (t("[ Borrar · y ]", "[ Delete · y ]"), RED, Hit::ConfirmDelete(true)),
+            (t("[ Cancelar · n ]", "[ Cancel · n ]"), DIM, Hit::ConfirmDelete(false)),
+        ],
     );
 }
 
 fn draw_rename(f: &mut Frame, app: &mut App, area: Rect) {
     let Modal::Rename(r) = &app.modal else { return };
     let (title, hint) = match &r.target {
-        RenameTarget::Title(_) => ("Renombrar chat", "Vacío: nombre automático (el primer mensaje)"),
-        RenameTarget::ChatGroup(_) => ("Grupo del chat", "Vacío: sin grupo"),
-        RenameTarget::Group(_) => ("Renombrar grupo", "Vacío: deshacer el grupo (no borra los chats)"),
+        RenameTarget::Title(_) => (
+            t("Renombrar chat", "Rename chat"),
+            t("Vacío: nombre automático (el primer mensaje)", "Empty: automatic name (the first message)"),
+        ),
+        RenameTarget::ChatGroup(_) => (t("Grupo del chat", "Chat group"), t("Vacío: sin grupo", "Empty: no group")),
+        RenameTarget::Group(_) => (
+            t("Renombrar grupo", "Rename group"),
+            t("Vacío: deshacer el grupo (no borra los chats)", "Empty: undo the group (keeps its chats)"),
+        ),
     };
     let groups = if matches!(r.target, RenameTarget::ChatGroup(_)) { app.groups() } else { Vec::new() };
     let rect = centered(area, 60, if groups.is_empty() { 9 } else { 11 });
@@ -1569,55 +1597,63 @@ fn draw_rename(f: &mut Frame, app: &mut App, area: Rect) {
         app,
         rect.y + rect.height - 2,
         rect,
-        &[("[ Cancelar · Esc ]", DIM, Hit::CloseModal), ("[ Guardar ↵ ]", GREEN, Hit::RenameSubmit)],
+        &[
+            (t("[ Cancelar · Esc ]", "[ Cancel · Esc ]"), DIM, Hit::CloseModal),
+            (t("[ Guardar ↵ ]", "[ Save ↵ ]"), GREEN, Hit::RenameSubmit),
+        ],
     );
 }
 
 fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
     let rows: &[(&str, &str)] = &[
-        ("", "Conversación"),
-        ("Enter", "Enviar mensaje"),
-        ("Shift+Enter · Alt+Enter · Ctrl+J", "Nueva línea"),
-        ("↑ / ↓", "Mover cursor · historial con la entrada vacía"),
-        ("!comando", "Ejecutar en la shell (también con sudo)"),
-        ("@archivo", "Etiquetar un archivo o carpeta (va su contenido)"),
-        ("/web <pregunta>", "Buscar en internet en ese mensaje"),
-        ("Esc · Ctrl+C", "Detener la respuesta o el comando"),
-        ("Ctrl+Y", "Copiar la última respuesta"),
-        ("Ctrl+V · Alt+V", "Pegar imagen o texto (en Windows, Alt+V)"),
-        ("PgUp / PgDn · rueda", "Desplazar el chat"),
-        ("", "Modos y modelos"),
-        ("Shift+Tab · Ctrl+T", "Cambiar entre Chat y Agente"),
-        ("Tab", "Agente: Preguntar → Aceptar ediciones → Plan → Auto"),
-        ("Ctrl+P", "Elegir proveedor y modelo (y conectar otros)"),
-        ("Ctrl+O", "Activar o quitar el modo Auto del agente"),
+        ("", t("Conversación", "Conversation")),
+        ("Enter", t("Enviar mensaje", "Send message")),
+        ("Shift+Enter · Alt+Enter · Ctrl+J", t("Nueva línea", "New line")),
+        ("↑ / ↓", t("Mover cursor · historial con la entrada vacía", "Move cursor · history when the input is empty")),
+        (t("!comando", "!command"), t("Ejecutar en la shell (también con sudo)", "Run in the shell (sudo too)")),
+        (t("@archivo", "@file"), t("Etiquetar un archivo o carpeta (va su contenido)", "Tag a file or folder (its content goes along)")),
+        (t("/web <pregunta>", "/web <question>"), t("Buscar en internet en ese mensaje", "Search the internet for that message")),
+        ("Esc · Ctrl+C", t("Detener la respuesta o el comando", "Stop the answer or the command")),
+        ("Ctrl+Y", t("Copiar la última respuesta", "Copy the last answer")),
+        ("Ctrl+V · Alt+V", t("Pegar imagen o texto (en Windows, Alt+V)", "Paste an image or text (on Windows, Alt+V)")),
+        (t("PgUp / PgDn · rueda", "PgUp / PgDn · wheel"), t("Desplazar el chat", "Scroll the chat")),
+        ("", t("Modos y modelos", "Modes and models")),
+        ("Shift+Tab · Ctrl+T", t("Cambiar entre Chat y Agente", "Switch between Chat and Agent")),
+        ("Tab", t("Agente: Preguntar → Aceptar ediciones → Plan → Auto", "Agent: Ask → Accept edits → Plan → Auto")),
+        ("Ctrl+P", t("Elegir proveedor y modelo (y conectar otros)", "Choose provider and model (and connect others)")),
+        ("Ctrl+O", t("Activar o quitar el modo Auto del agente", "Turn the agent's Auto mode on or off")),
         ("", "Chats"),
-        ("Ctrl+N", "Nuevo chat"),
-        ("Ctrl+R · /resume", "Continuar un chat anterior"),
-        ("F3 · /group <nombre>", "Poner el chat en un grupo"),
-        ("F2 · doble clic · ✎", "Cambiar el nombre del chat"),
-        ("Alt+↑ / Alt+↓", "Chat anterior / siguiente"),
-        ("Ctrl+B", "Mostrar u ocultar el panel"),
-        ("Ctrl+Q", "Salir"),
-        ("", "Ratón"),
-        ("clic", "Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir"),
-        ("título de un grupo", "Plegar o desplegar · ● cambia el color · ✎ renombrar"),
-        ("arrastrar borde", "Cambiar el ancho del panel lateral"),
-        ("arrastrar sobre texto", "Seleccionar y copiar al soltar"),
-        ("soltar archivos", "Imágenes se adjuntan · otros se etiquetan con @"),
-        ("", "Comandos (escribe / para ver el menú)"),
-        ("/connect [proveedor]", "Añadir un proveedor o su API key"),
-        ("/nombre-skill <petición>", "Usar una skill de ~/.config/synapsis/skills"),
-        ("/title", "Sugerir un nombre para el chat según lo que se habla"),
-        ("/retry", "Repetir la última respuesta"),
-        ("/compact", "Resumir un chat largo para que el modelo no olvide"),
-        ("/theme", "Cambiar los colores"),
+        ("Ctrl+N", t("Nuevo chat", "New chat")),
+        ("Ctrl+R · /resume", t("Continuar un chat anterior", "Continue an earlier chat")),
+        (t("F3 · /group <nombre>", "F3 · /group <name>"), t("Poner el chat en un grupo", "Put the chat in a group")),
+        (t("F2 · doble clic · ✎", "F2 · double click · ✎"), t("Cambiar el nombre del chat", "Rename the chat")),
+        ("Alt+↑ / Alt+↓", t("Chat anterior / siguiente", "Previous / next chat")),
+        ("Ctrl+B", t("Mostrar u ocultar el panel", "Show or hide the panel")),
+        ("Ctrl+Q", t("Salir", "Quit")),
+        ("", t("Ratón", "Mouse")),
+        (t("clic", "click"), t("Botones, chats, modelo, modo, ⧉ copiar, ▸ expandir", "Buttons, chats, model, mode, ⧉ copy, ▸ expand")),
+        (t("título de un grupo", "a group's title"), t("Plegar o desplegar · ● cambia el color · ✎ renombrar", "Fold or unfold · ● changes the color · ✎ rename")),
+        (t("arrastrar borde", "drag the border"), t("Cambiar el ancho del panel lateral", "Change the width of the side panel")),
+        (t("arrastrar sobre texto", "drag over text"), t("Seleccionar y copiar al soltar", "Select, and copy on release")),
+        (t("soltar archivos", "drop files"), t("Imágenes se adjuntan · otros se etiquetan con @", "Images are attached · others are tagged with @")),
+        ("", t("Comandos (escribe / para ver el menú)", "Commands (type / to see the menu)")),
+        (t("/connect [proveedor]", "/connect [provider]"), t("Añadir un proveedor o su API key", "Add a provider or its API key")),
+        (t("/nombre-skill <petición>", "/skill-name <request>"), t("Usar una skill de ~/.config/synapsis/skills", "Use a skill from ~/.config/synapsis/skills")),
+        ("/title", t("Sugerir un nombre para el chat según lo que se habla", "Suggest a name for the chat from what it's about")),
+        ("/retry", t("Repetir la última respuesta", "Repeat the last answer")),
+        ("/compact", t("Resumir un chat largo para que el modelo no olvide", "Summarize a long chat so the model doesn't forget")),
+        ("/theme", t("Cambiar los colores", "Change the colors")),
+        ("/language", t("Cambiar el idioma (español o inglés)", "Change the language (Spanish or English)")),
     ];
-    let rect = centered(area, 76, rows.len() as u16 + 4);
+    // As wide as its longest line, so nothing is cut (when the window allows it).
+    let key_w = rows.iter().map(|(k, _)| str_w(k)).max().unwrap_or(0) + 2;
+    let desc_w = rows.iter().map(|(_, d)| str_w(d)).max().unwrap_or(0);
+    let rect = centered(area, (key_w + desc_w + 7) as u16, rows.len() as u16 + 4);
     app.hits.push((area, Hit::CloseModal));
     f.render_widget(Clear, rect);
-    let block = modal_block(concat!("Ayuda · synapsis v", env!("CARGO_PKG_VERSION")), BLUE).title_bottom(
-        Line::from(Span::styled(" cualquier tecla o clic para cerrar ", fg(DIM))).right_aligned(),
+    let title = tr!("Ayuda · synapsis v{}", "Help · synapsis v{}", env!("CARGO_PKG_VERSION"));
+    let block = modal_block(&title, BLUE).title_bottom(
+        Line::from(Span::styled(t(" cualquier tecla o clic para cerrar ", " any key or click to close "), fg(DIM))).right_aligned(),
     );
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -1628,7 +1664,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
                 Line::from(Span::styled(format!(" {d}"), bold(PURPLE)))
             } else {
                 Line::from(vec![
-                    Span::styled(format!("   {k:<32}"), fg(CYAN)),
+                    Span::styled(format!("   {k}{}", " ".repeat(key_w - str_w(k))), fg(CYAN)),
                     Span::styled(d.to_string(), fg(FG)),
                 ])
             }
@@ -1661,14 +1697,14 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
 
     let fields = c.fields();
     let bottom = match &step {
-        Step::Choose => " ↑↓ mover · Enter elegir · escribe para buscar · Esc cerrar ".to_string(),
+        Step::Choose => t(" ↑↓ mover · Enter elegir · escribe para buscar · Esc cerrar ", " ↑↓ move · Enter choose · type to search · Esc close ").to_string(),
         Step::Field(fl) => {
             let pos = fields.iter().position(|x| x == fl).unwrap_or(0) + 1;
-            format!(" paso {pos}/{} · Enter seguir · Esc atrás ", fields.len())
+            tr!(" paso {pos}/{} · Enter seguir · Esc atrás ", " step {pos}/{} · Enter next · Esc back ", fields.len())
         }
         _ => String::new(),
     };
-    let block = modal_block("Conectar proveedor", GREEN)
+    let block = modal_block(t("Conectar proveedor", "Connect a provider"), GREEN)
         .title_bottom(Line::from(Span::styled(bottom, fg(DIM))).right_aligned());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -1684,7 +1720,7 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
             let list_idx = connect::filtered(&c.filter);
             c.sel = c.sel.min(list_idx.len().saturating_sub(1));
             let search = Line::from(vec![
-                Span::styled(" Buscar: ", fg(DIM)),
+                Span::styled(t(" Buscar: ", " Search: "), fg(DIM)),
                 Span::styled(c.filter.clone(), bold(FG)),
                 Span::styled("▏", fg(GREEN)),
             ]);
@@ -1707,14 +1743,14 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
                 let r = Rect { y: list.y + row as u16, height: 1, ..list };
                 let existing = (!p.id.is_empty()).then(|| app.cfg.provider(p.id)).flatten();
                 let (status, st) = match existing {
-                    Some(e) if e.needs_key() && e.is_ready() => ("✓ conectado", fg(GREEN)),
-                    Some(e) if e.needs_key() => ("sin clave", fg(FAINT)),
-                    Some(_) => ("✓ configurado", fg(GREEN)),
+                    Some(e) if e.needs_key() && e.is_ready() => (t("✓ conectado", "✓ connected"), fg(GREEN)),
+                    Some(e) if e.needs_key() => (t("sin clave", "no key"), fg(FAINT)),
+                    Some(_) => (t("✓ configurado", "✓ configured"), fg(GREEN)),
                     None => ("", fg(FAINT)),
                 };
                 let line = Line::from(vec![
-                    Span::styled(format!("  {:<32}", p.label), fg(FG)),
-                    Span::styled(format!("{:<15}", p.group), fg(DIM)),
+                    Span::styled(format!("  {:<32}", connect::label(p)), fg(FG)),
+                    Span::styled(format!("{:<15}", connect::group(p)), fg(DIM)),
                     Span::styled(status, st),
                 ]);
                 let style = if pos == sel {
@@ -1733,33 +1769,49 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
             let Modal::Connect(c) = &app.modal else { return };
             let p = c.preset();
             let mut lines = vec![
-                Line::from(Span::styled(format!(" {}", p.label), bold(PURPLE))),
+                Line::from(Span::styled(format!(" {}", connect::label(p)), bold(PURPLE))),
                 Line::default(),
             ];
             let (prompt, hint) = match field {
                 Field::Name => (
-                    "Nombre para este proveedor:".to_string(),
-                    "Aparece en el selector de modelos, p. ej. «mi-servidor». Sin espacios.".to_string(),
+                    t("Nombre para este proveedor:", "Name for this provider:").to_string(),
+                    t(
+                        "Aparece en el selector de modelos, p. ej. «mi-servidor». Sin espacios.",
+                        "It shows in the model list, e.g. \"my-server\". No spaces.",
+                    )
+                    .to_string(),
                 ),
                 Field::Url => (
-                    "URL base de la API:".to_string(),
+                    t("URL base de la API:", "API base URL:").to_string(),
                     match p.kind {
-                        crate::config::ProviderKind::Openai => "Suele terminar en /v1 (synapsis añade /chat/completions).",
-                        crate::config::ProviderKind::Anthropic => "Sin /v1 al final (synapsis añade /v1/messages).",
-                        crate::config::ProviderKind::Ollama => "La dirección de Ollama, p. ej. http://192.168.1.10:11434",
+                        crate::config::ProviderKind::Openai => t(
+                            "Suele terminar en /v1 (synapsis añade /chat/completions).",
+                            "It usually ends in /v1 (synapsis adds /chat/completions).",
+                        ),
+                        crate::config::ProviderKind::Anthropic => {
+                            t("Sin /v1 al final (synapsis añade /v1/messages).", "Without /v1 at the end (synapsis adds /v1/messages).")
+                        }
+                        crate::config::ProviderKind::Ollama => {
+                            t("La dirección de Ollama, p. ej. http://192.168.1.10:11434", "Ollama's address, e.g. http://192.168.1.10:11434")
+                        }
                     }
                     .to_string(),
                 ),
                 Field::Key => {
                     let saved = app.cfg.provider(&c.name).is_some_and(|x| x.saved_key.is_some());
                     let hint = if c.env_key_set() {
-                        format!("Ya tienes {} exportada: deja vacío para usarla.", p.env.unwrap_or_default())
+                        let env = p.env.unwrap_or_default();
+                        tr!("Ya tienes {env} exportada: deja vacío para usarla.", "You already export {env}: leave empty to use it.")
                     } else if saved {
-                        "Ya hay una clave guardada: deja vacío para mantenerla.".to_string()
+                        t("Ya hay una clave guardada: deja vacío para mantenerla.", "A key is already saved: leave empty to keep it.").to_string()
                     } else if p.key == KeyNeed::Optional {
-                        "Opcional: deja vacío si el servidor no pide clave.".to_string()
+                        t("Opcional: deja vacío si el servidor no pide clave.", "Optional: leave empty if the server needs no key.").to_string()
                     } else {
-                        "Pégala con Ctrl+Shift+V (o el atajo de pegar de tu terminal).".to_string()
+                        t(
+                            "Pégala con Ctrl+Shift+V (o el atajo de pegar de tu terminal).",
+                            "Paste it with Ctrl+Shift+V (or your terminal's paste shortcut).",
+                        )
+                        .to_string()
                     };
                     ("API key:".to_string(), hint)
                 }
@@ -1790,43 +1842,43 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
             }
             if field == Field::Key {
                 below.push(Line::from(Span::styled(
-                    trunc(&format!(" Se guarda en {} (solo tu usuario puede leerlo).", short_path(&Auth::path())), w + 1),
+                    trunc(&tr!(" Se guarda en {} (solo tu usuario puede leerlo).", " Saved in {} (only your user can read it).", short_path(&Auth::path())), w + 1),
                     fg(FAINT),
                 )));
             }
             f.render_widget(Paragraph::new(below), Rect { y: inner.y + 9, height: 3, ..inner });
             let last = fields.last() == Some(&field);
-            let next = if last { "[ Probar y guardar ↵ ]" } else { "[ Siguiente ↵ ]" };
-            buttons(f, app, btn_y, inner, &[("[ ← Atrás ]", DIM, Hit::ConnectBack), (next, GREEN, Hit::ConnectNext)]);
+            let next = if last { t("[ Probar y guardar ↵ ]", "[ Test and save ↵ ]") } else { t("[ Siguiente ↵ ]", "[ Next ↵ ]") };
+            buttons(f, app, btn_y, inner, &[(t("[ ← Atrás ]", "[ ← Back ]"), DIM, Hit::ConnectBack), (next, GREEN, Hit::ConnectNext)]);
         }
         Step::Testing => {
             let Modal::Connect(c) = &app.modal else { return };
             let spin = SPINNER[app.spinner % SPINNER.len()];
             let lines = vec![
-                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::from(Span::styled(format!(" {}", connect::label(c.preset())), bold(PURPLE))),
                 Line::default(),
-                Line::from(Span::styled(format!(" {spin} Probando la conexión…"), fg(YELLOW))),
+                Line::from(Span::styled(tr!(" {spin} Probando la conexión…", " {spin} Testing the connection…"), fg(YELLOW))),
                 Line::from(Span::styled(trunc(&format!("   {}", c.url), w), fg(DIM))),
             ];
             f.render_widget(Paragraph::new(lines), inner);
-            buttons(f, app, btn_y, inner, &[("[ Cancelar · Esc ]", DIM, Hit::ConnectBack)]);
+            buttons(f, app, btn_y, inner, &[(t("[ Cancelar · Esc ]", "[ Cancel · Esc ]"), DIM, Hit::ConnectBack)]);
         }
         Step::Failed(err) => {
             let Modal::Connect(c) = &app.modal else { return };
             let mut lines = vec![
-                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::from(Span::styled(format!(" {}", connect::label(c.preset())), bold(PURPLE))),
                 Line::default(),
-                Line::from(Span::styled(" ✖ No se pudo conectar:", bold(RED))),
+                Line::from(Span::styled(t(" ✖ No se pudo conectar:", " ✖ Could not connect:"), bold(RED))),
             ];
             let g = vec![Span::raw("   ")];
             lines.extend(markdown::wrap(vec![Span::styled(err, fg(RED))], w, &g, &g, true).into_iter().take(6));
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                trunc(" Revisa la clave o la URL. Si el servicio no tiene lista de modelos,", w + 1),
+                trunc(t(" Revisa la clave o la URL. Si el servicio no tiene lista de modelos,", " Check the key or the URL. If the service has no list of models,"), w + 1),
                 fg(DIM),
             )));
             lines.push(Line::from(Span::styled(
-                trunc(" guárdalo igualmente y escribe proveedor/modelo en el selector.", w + 1),
+                trunc(t(" guárdalo igualmente y escribe proveedor/modelo en el selector.", " save it anyway and type provider/model in the model list."), w + 1),
                 fg(DIM),
             )));
             f.render_widget(Paragraph::new(lines), inner);
@@ -1836,23 +1888,23 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
                 btn_y,
                 inner,
                 &[
-                    ("[ Editar ↵ ]", BLUE, Hit::ConnectNext),
-                    ("[ Guardar igualmente · g ]", YELLOW, Hit::ConnectSaveAnyway),
-                    ("[ Cancelar ]", DIM, Hit::CloseModal),
+                    (t("[ Editar ↵ ]", "[ Edit ↵ ]"), BLUE, Hit::ConnectNext),
+                    (t("[ Guardar igualmente · g ]", "[ Save anyway · g ]"), YELLOW, Hit::ConnectSaveAnyway),
+                    (t("[ Cancelar ]", "[ Cancel ]"), DIM, Hit::CloseModal),
                 ],
             );
         }
         Step::Done(n) => {
             let Modal::Connect(c) = &app.modal else { return };
             let mut lines = vec![
-                Line::from(Span::styled(format!(" {}", c.preset().label), bold(PURPLE))),
+                Line::from(Span::styled(format!(" {}", connect::label(c.preset())), bold(PURPLE))),
                 Line::default(),
-                Line::from(Span::styled(format!(" ✓ «{}» conectado y guardado", c.name), bold(GREEN))),
+                Line::from(Span::styled(tr!(" ✓ «{}» conectado y guardado", " ✓ “{}” connected and saved", c.name), bold(GREEN))),
                 Line::from(Span::styled(
                     if n > 0 {
-                        format!("   {n} modelos disponibles.")
+                        tr!("   {n} modelos disponibles.", "   {n} models available.")
                     } else {
-                        format!("   La API no devolvió modelos: en el selector escribe {}/modelo.", c.name)
+                        tr!("   La API no devolvió modelos: en el selector escribe {}/modelo.", "   The API returned no models: in the model list type {}/model.", c.name)
                     },
                     fg(FG),
                 )),
@@ -1862,7 +1914,7 @@ fn draw_connect(f: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::from(Span::styled(trunc(&format!(" ⚠ {e}"), w + 1), fg(YELLOW))));
             }
             f.render_widget(Paragraph::new(lines), inner);
-            buttons(f, app, btn_y, inner, &[("[ Elegir modelo ↵ ]", GREEN, Hit::ConnectNext)]);
+            buttons(f, app, btn_y, inner, &[(t("[ Elegir modelo ↵ ]", "[ Choose model ↵ ]"), GREEN, Hit::ConnectNext)]);
         }
     }
 }
@@ -1876,15 +1928,15 @@ fn draw_sudo(f: &mut Frame, app: &mut App, area: Rect) {
     let rect = centered(area, 70, 13);
     app.hits.push((area, Hit::ModalBody));
     f.render_widget(Clear, rect);
-    let block = modal_block("Contraseña de sudo", ORANGE).title_bottom(
-        Line::from(Span::styled(" Enter ejecutar · Esc cancelar ", fg(DIM))).right_aligned(),
+    let block = modal_block(t("Contraseña de sudo", "sudo password"), ORANGE).title_bottom(
+        Line::from(Span::styled(t(" Enter ejecutar · Esc cancelar ", " Enter run · Esc cancel "), fg(DIM))).right_aligned(),
     );
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let w = inner.width.saturating_sub(2) as usize;
     let first = command.lines().next().unwrap_or_default();
     let lines = vec![
-        Line::from(Span::styled(" El comando necesita permisos de administrador:", fg(FG))),
+        Line::from(Span::styled(t(" El comando necesita permisos de administrador:", " The command needs administrator rights:"), fg(FG))),
         Line::from(vec![Span::styled(" $ ", bold(ORANGE)), Span::styled(trunc(first, w.saturating_sub(3)), bold(FG))]),
     ];
     f.render_widget(Paragraph::new(lines), inner);
@@ -1899,13 +1951,13 @@ fn draw_sudo(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let status = if checking {
         Line::from(Span::styled(
-            format!(" {} comprobando…", SPINNER[app.spinner % SPINNER.len()]),
+            tr!(" {} comprobando…", " {} checking…", SPINNER[app.spinner % SPINNER.len()]),
             fg(YELLOW),
         ))
     } else if let Some(e) = error {
         Line::from(Span::styled(format!(" ✖ {e}"), bold(RED)))
     } else {
-        Line::from(Span::styled(" Solo se guarda en memoria, 5 minutos. Nunca se envía al modelo.", fg(FAINT)))
+        Line::from(Span::styled(t(" Solo se guarda en memoria, 5 minutos. Nunca se envía al modelo.", " Kept only in memory, for 5 minutes. Never sent to the model."), fg(FAINT)))
     };
     f.render_widget(Paragraph::new(status), Rect { y: inner.y + 7, height: 1, ..inner });
     buttons(
@@ -1913,7 +1965,7 @@ fn draw_sudo(f: &mut Frame, app: &mut App, area: Rect) {
         app,
         inner.y + inner.height - 1,
         inner,
-        &[("[ Cancelar ]", DIM, Hit::CloseModal), ("[ Ejecutar ↵ ]", ORANGE, Hit::SudoSubmit)],
+        &[(t("[ Cancelar ]", "[ Cancel ]"), DIM, Hit::CloseModal), (t("[ Ejecutar ↵ ]", "[ Run ↵ ]"), ORANGE, Hit::SudoSubmit)],
     );
 }
 
@@ -1994,8 +2046,8 @@ fn draw_slash_menu(f: &mut Frame, app: &mut App, input: Rect, bounds: Rect) {
             ])
         })
         .collect();
-    let title = if items.iter().any(|i| i.kind == SlashKind::Skill) { "Comandos y skills" } else { "Comandos" };
-    let hint = " ↑↓ mover · Tab completar · Enter elegir · Esc cerrar ";
+    let title = if items.iter().any(|i| i.kind == SlashKind::Skill) { t("Comandos y skills", "Commands and skills") } else { t("Comandos", "Commands") };
+    let hint = t(" ↑↓ mover · Tab completar · Enter elegir · Esc cerrar ", " ↑↓ move · Tab complete · Enter choose · Esc close ");
     if let Some((r, scroll)) =
         popup(f, app, input, bounds, title, hint, CYAN, rows, app.slash_sel, app.slash_scroll, Hit::SlashItem)
     {
@@ -2026,13 +2078,13 @@ fn draw_mention_menu(f: &mut Frame, app: &mut App, input: Rect, bounds: Rect) {
             ])
         })
         .collect();
-    let hint = " ↑↓ mover · Tab/Enter etiquetar · Esc cerrar ";
+    let hint = t(" ↑↓ mover · Tab/Enter etiquetar · Esc cerrar ", " ↑↓ move · Tab/Enter tag · Esc close ");
     if let Some((r, scroll)) = popup(
         f,
         app,
         input,
         bounds,
-        "Etiquetar archivo",
+        t("Etiquetar archivo", "Tag a file"),
         hint,
         GREEN,
         rows,

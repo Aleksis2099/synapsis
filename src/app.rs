@@ -16,6 +16,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::agent::{self, AgentMode, AppEvent, Approval, RunCtx, RunEvent};
 use crate::clipboard;
+use crate::lang::t;
+use crate::tr;
 use crate::images;
 use crate::config::{Config, Mode, State};
 use crate::connect::{self, Connect};
@@ -86,27 +88,29 @@ pub struct SlashItem {
     pub kind: SlashKind,
 }
 
-const COMMANDS: &[(&str, &str, &str, SlashKind)] = &[
-    ("new", "", "Nuevo chat", SlashKind::Command),
-    ("resume", "", "Continuar un chat anterior", SlashKind::Command),
-    ("model", "", "Elegir proveedor y modelo", SlashKind::Command),
-    ("connect", "[proveedor]", "Añadir un proveedor o su API key", SlashKind::Command),
-    ("chat", "", "Cambiar a modo chat", SlashKind::Command),
-    ("agent", "", "Cambiar a modo agente", SlashKind::Command),
-    ("plan", "", "Agente en modo plan: solo lee y propone", SlashKind::Command),
-    ("auto", "", "Agente en modo auto: no pide permiso (este chat)", SlashKind::Command),
-    ("rename", "[nombre]", "Cambiar el nombre de este chat", SlashKind::Command),
-    ("title", "", "Sugerir un nombre según lo que se habla en el chat", SlashKind::Command),
-    ("group", "[nombre]", "Poner este chat en un grupo", SlashKind::Command),
-    ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", SlashKind::CommandArg),
-    ("retry", "", "Repetir la última respuesta", SlashKind::Command),
-    ("compact", "", "Resumir el chat para que el modelo no olvide", SlashKind::Command),
-    ("theme", "", "Cambiar los colores", SlashKind::Command),
-    ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", SlashKind::CommandArg),
-    ("skills", "", "Ver las skills instaladas", SlashKind::Command),
-    ("clear", "", "Vaciar este chat", SlashKind::Command),
-    ("help", "", "Atajos y ayuda", SlashKind::Command),
-    ("quit", "", "Salir", SlashKind::Command),
+/// Name, arguments, description in Spanish and in English.
+const COMMANDS: &[(&str, &str, &str, &str, SlashKind)] = &[
+    ("new", "", "Nuevo chat", "New chat", SlashKind::Command),
+    ("resume", "", "Continuar un chat anterior", "Continue an earlier chat", SlashKind::Command),
+    ("model", "", "Elegir proveedor y modelo", "Choose provider and model", SlashKind::Command),
+    ("connect", "[proveedor]", "Añadir un proveedor o su API key", "Add a provider or its API key", SlashKind::Command),
+    ("chat", "", "Cambiar a modo chat", "Switch to chat mode", SlashKind::Command),
+    ("agent", "", "Cambiar a modo agente", "Switch to agent mode", SlashKind::Command),
+    ("plan", "", "Agente en modo plan: solo lee y propone", "Agent in plan mode: only reads and proposes", SlashKind::Command),
+    ("auto", "", "Agente en modo auto: no pide permiso (este chat)", "Agent in auto mode: asks for nothing (this chat)", SlashKind::Command),
+    ("rename", "[nombre]", "Cambiar el nombre de este chat", "Rename this chat", SlashKind::Command),
+    ("title", "", "Sugerir un nombre según lo que se habla en el chat", "Suggest a name from what the chat is about", SlashKind::Command),
+    ("group", "[nombre]", "Poner este chat en un grupo", "Put this chat in a group", SlashKind::Command),
+    ("web", "<pregunta>", "Buscar en internet en este mensaje (SearXNG)", "Search the internet for this message (SearXNG)", SlashKind::CommandArg),
+    ("retry", "", "Repetir la última respuesta", "Repeat the last answer", SlashKind::Command),
+    ("compact", "", "Resumir el chat para que el modelo no olvide", "Summarize the chat so the model doesn't forget", SlashKind::Command),
+    ("theme", "", "Cambiar los colores", "Change the colors", SlashKind::Command),
+    ("language", "[es|en]", "Cambiar el idioma (español o inglés)", "Change the language (Spanish or English)", SlashKind::Command),
+    ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", "Change the working folder", SlashKind::CommandArg),
+    ("skills", "", "Ver las skills instaladas", "See the installed skills", SlashKind::Command),
+    ("clear", "", "Vaciar este chat", "Empty this chat", SlashKind::Command),
+    ("help", "", "Atajos y ayuda", "Shortcuts and help", SlashKind::Command),
+    ("quit", "", "Salir", "Quit", SlashKind::Command),
 ];
 
 pub enum ModelList {
@@ -441,7 +445,7 @@ impl App {
             tokio::spawn(async move {
                 let result = tokio::time::timeout(Duration::from_secs(20), client.list_models())
                     .await
-                    .map_err(|_| "tiempo de espera agotado".to_string())
+                    .map_err(|_| t("tiempo de espera agotado", "timed out").to_string())
                     .and_then(|r| r.map_err(|e| format!("{e:#}")));
                 let _ = tx.send(AppEvent::Models { provider: name, result });
             });
@@ -500,7 +504,7 @@ impl App {
                 EntryKind::Action,
                 "",
                 "",
-                "＋ Conectar un proveedor…  (/connect)".into(),
+                t("＋ Conectar un proveedor…  (/connect)", "＋ Connect a provider…  (/connect)").into(),
                 String::new(),
             ));
         }
@@ -522,7 +526,7 @@ impl App {
                     EntryKind::Action,
                     &p.name,
                     "",
-                    "⚠ falta la API key — Enter o clic para conectar".into(),
+                    t("⚠ falta la API key — Enter o clic para conectar", "⚠ API key missing — Enter or click to connect").into(),
                     String::new(),
                 ));
                 continue;
@@ -532,17 +536,17 @@ impl App {
             }
             match self.models.get(&p.name) {
                 Some(ModelList::Loading) => {
-                    out.push(entry(EntryKind::Info, &p.name, "", "cargando modelos…".into(), String::new()))
+                    out.push(entry(EntryKind::Info, &p.name, "", t("cargando modelos…", "loading models…").into(), String::new()))
                 }
                 Some(ModelList::Failed(e)) => {
                     let e: String = e.chars().take(120).collect();
-                    out.push(entry(EntryKind::Info, &p.name, "", format!("error: {e}"), String::new()))
+                    out.push(entry(EntryKind::Info, &p.name, "", tr!("error: {e}", "error: {e}"), String::new()))
                 }
                 _ if models.is_empty() && filter.is_empty() => out.push(entry(
                     EntryKind::Info,
                     &p.name,
                     "",
-                    "sin modelos (escribe proveedor/modelo para usar uno)".into(),
+                    t("sin modelos (escribe proveedor/modelo para usar uno)", "no models (type provider/model to use one)").into(),
                     String::new(),
                 )),
                 _ => {}
@@ -558,12 +562,12 @@ impl App {
                 _ => model.to_string(),
             };
             if !self.models_for(&p.name).contains(&typed) {
-                out.push(entry(EntryKind::Header, &p.name, "", "personalizado".into(), String::new()));
+                out.push(entry(EntryKind::Header, &p.name, "", t("personalizado", "custom").into(), String::new()));
                 out.push(entry(
                     EntryKind::Model,
                     &p.name,
                     &typed,
-                    format!("usar «{typed}» con {}", p.name),
+                    tr!("usar «{typed}» con {}", "use “{typed}” with {}", p.name),
                     String::new(),
                 ));
             }
@@ -630,7 +634,7 @@ impl App {
         self.state.provider = provider.clone();
         self.state.model = model.clone();
         self.state.save();
-        self.set_status(format!("Modelo: {provider} › {model}"), false);
+        self.set_status(tr!("Modelo: {provider} › {model}", "Model: {provider} › {model}"), false);
     }
 
     // ── sessions ────────────────────────────────────────────────────────────
@@ -663,9 +667,9 @@ impl App {
         if dir.is_dir() {
             let _ = std::env::set_current_dir(&dir);
             self.cwd = dir;
-            self.set_status(format!("Carpeta de este chat: {}", self.cwd.display()), false);
+            self.set_status(tr!("Carpeta de este chat: {}", "This chat's folder: {}", self.cwd.display()), false);
         } else {
-            let msg = format!("Ya no existe la carpeta de este chat ({}). Se usa {}", dir.display(), self.cwd.display());
+            let msg = tr!("Ya no existe la carpeta de este chat ({}). Se usa {}", "This chat's folder no longer exists ({}). Using {}", dir.display(), self.cwd.display());
             self.set_status(msg, true);
         }
     }
@@ -679,7 +683,7 @@ impl App {
             "xdg-open"
         };
         if !std::path::Path::new(path).exists() {
-            self.set_status("La imagen ya no existe", true);
+            self.set_status(t("La imagen ya no existe", "The image no longer exists"), true);
             return;
         }
         let ok = std::process::Command::new(OPEN)
@@ -690,7 +694,7 @@ impl App {
             .spawn()
             .is_ok();
         if !ok {
-            self.set_status(format!("No se pudo abrir ({OPEN}): {path}"), true);
+            self.set_status(tr!("No se pudo abrir ({OPEN}): {path}", "Could not open ({OPEN}): {path}"), true);
         }
     }
 
@@ -804,7 +808,7 @@ impl App {
         s.save();
         self.sync_group_colors();
         self.sidebar_reveal = true;
-        let msg = if name.is_empty() { "Chat sin grupo".into() } else { format!("Chat en el grupo «{name}»") };
+        let msg = if name.is_empty() { t("Chat sin grupo", "Chat without a group").into() } else { tr!("Chat en el grupo «{name}»", "Chat in the group “{name}”") };
         self.set_status(msg, false);
     }
 
@@ -832,9 +836,9 @@ impl App {
         self.state.save();
         self.sidebar_reveal = true;
         let msg = if name.is_empty() {
-            format!("Grupo «{old}» deshecho; sus chats siguen aquí")
+            tr!("Grupo «{old}» deshecho; sus chats siguen aquí", "Group “{old}” undone; its chats are still here")
         } else {
-            format!("Grupo «{old}» → «{name}»")
+            tr!("Grupo «{old}» → «{name}»", "Group “{old}” → “{name}”")
         };
         self.set_status(msg, false);
     }
@@ -861,7 +865,7 @@ impl App {
 
     fn open_resume(&mut self) {
         if self.resume_entries().is_empty() {
-            self.set_status("No hay otros chats que continuar", false);
+            self.set_status(t("No hay otros chats que continuar", "There are no other chats to continue"), false);
         } else {
             self.modal = Modal::Resume(Picker::default());
         }
@@ -921,7 +925,7 @@ impl App {
             self.current = self.current.saturating_sub(1);
         }
         self.sync_group_colors();
-        self.set_status(format!("Chat «{}» borrado", s.display_title()), false);
+        self.set_status(tr!("Chat «{}» borrado", "Chat “{}” deleted", s.display_title()), false);
         self.enter_chat_dir();
     }
 
@@ -933,10 +937,10 @@ impl App {
     /// `/title`: the model proposes a name, shown in the rename dialog to accept or change.
     fn suggest_title(&mut self) {
         if !live(&self.cur().messages).iter().any(|m| m.role == Role::Assistant) {
-            self.set_status("Todavía no hay de qué ponerle nombre", false);
+            self.set_status(t("Todavía no hay de qué ponerle nombre", "There is nothing to name yet"), false);
         } else if self.model_ready() {
             self.request_title(self.current, true);
-            self.set_status("Pensando un nombre…", false);
+            self.set_status(t("Pensando un nombre…", "Thinking of a name…"), false);
         }
     }
 
@@ -954,7 +958,7 @@ impl App {
         let Some(idx) = self.sessions.iter().position(|s| s.id == session) else { return };
         let (title, usage) = match result {
             Ok(r) => r,
-            Err(e) if suggest => return self.set_status(format!("No se pudo sugerir un nombre: {e}"), true),
+            Err(e) if suggest => return self.set_status(tr!("No se pudo sugerir un nombre: {e}", "Could not suggest a name: {e}"), true),
             Err(_) => return,
         };
         let s = &mut self.sessions[idx];
@@ -969,11 +973,11 @@ impl App {
         } else if idx == self.current && matches!(self.modal, Modal::None) {
             s.save();
             self.open_name_dialog(RenameTarget::Title(session.to_string()), &title);
-            self.set_status("Nombre sugerido: Enter para usarlo, Esc para dejarlo como estaba", false);
+            self.set_status(t("Nombre sugerido: Enter para usarlo, Esc para dejarlo como estaba", "Suggested name: Enter to use it, Esc to keep the old one"), false);
         } else {
             s.save();
             let t = s.display_title();
-            self.set_status(format!("Nombre sugerido para «{t}»: «{title}» (usa /rename)"), false);
+            self.set_status(tr!("Nombre sugerido para «{t}»: «{title}» (usa /rename)", "Suggested name for “{t}”: “{title}” (use /rename)"), false);
         }
     }
 
@@ -996,9 +1000,9 @@ impl App {
         }
         s.save();
         let msg = if s.renamed {
-            format!("Chat renombrado: «{}»", s.title)
+            tr!("Chat renombrado: «{}»", "Chat renamed: “{}”", s.title)
         } else {
-            format!("Nombre automático: «{}»", s.display_title())
+            tr!("Nombre automático: «{}»", "Automatic name: “{}”", s.display_title())
         };
         self.set_status(msg, false);
     }
@@ -1051,10 +1055,10 @@ impl App {
         s.mode = mode;
         s.save();
         let msg = match mode {
-            Mode::Chat => "Modo chat: el modelo solo conversa".to_string(),
+            Mode::Chat => t("Modo chat: el modelo solo conversa", "Chat mode: the model only talks").to_string(),
             Mode::Agent => {
                 let m = self.cur().agent_mode();
-                format!("Modo agente · {}: {}", m.label(), m.describe())
+                tr!("Modo agente · {}: {}", "Agent mode · {}: {}", m.label(), m.describe())
             }
         };
         self.set_status(msg, false);
@@ -1062,14 +1066,14 @@ impl App {
 
     fn set_agent_mode(&mut self, mode: AgentMode) {
         self.cur().set_agent_mode(mode);
-        self.set_status(format!("Agente · {}: {}", mode.label(), mode.describe()), mode == AgentMode::Auto);
+        self.set_status(tr!("Agente · {}: {}", "Agent · {}: {}", mode.label(), mode.describe()), mode == AgentMode::Auto);
     }
 
     /// `Tab`. While the agent works `Auto` is skipped: passing through it on the
     /// way to another mode could let a command run unasked.
     fn cycle_agent_mode(&mut self) {
         if self.cur().mode != Mode::Agent {
-            self.set_status("Tab cambia el modo del agente · Shift+Tab pasa de Chat a Agente", false);
+            self.set_status(t("Tab cambia el modo del agente · Shift+Tab pasa de Chat a Agente", "Tab changes the agent's mode · Shift+Tab goes from Chat to Agent"), false);
             return;
         }
         let mut next = self.cur().agent_mode().next();
@@ -1081,7 +1085,7 @@ impl App {
 
     fn toggle_auto(&mut self) {
         if self.cur().mode != Mode::Agent {
-            self.set_status("Ctrl+O es del modo agente · Shift+Tab pasa de Chat a Agente", false);
+            self.set_status(t("Ctrl+O es del modo agente · Shift+Tab pasa de Chat a Agente", "Ctrl+O is for agent mode · Shift+Tab goes from Chat to Agent"), false);
             return;
         }
         let auto = self.cur().agent_mode() == AgentMode::Auto;
@@ -1106,7 +1110,7 @@ impl App {
         if let Some(rest) = text.strip_prefix("/web") {
             if rest.trim().is_empty() {
                 self.input.set_text("/web ");
-                self.set_status("Escribe lo que quieres buscar después de /web", false);
+                self.set_status(t("Escribe lo que quieres buscar después de /web", "Write what you want to search for after /web"), false);
                 return;
             }
             if rest.starts_with(char::is_whitespace) {
@@ -1124,13 +1128,13 @@ impl App {
             if let Some(sk) = self.skills.iter().find(|s| s.name == name).cloned() {
                 if msg.trim().is_empty() {
                     self.input.set_text(&format!("/{name} "));
-                    self.set_status(format!("Escribe tu petición después de /{name}"), false);
+                    self.set_status(tr!("Escribe tu petición después de /{name}", "Write your request after /{name}"), false);
                     return;
                 }
                 match sk.load() {
                     Ok(body) => skill = Some((sk.name.clone(), body)),
                     Err(e) => {
-                        self.set_status(format!("No se pudo leer la skill {name}: {e}"), true);
+                        self.set_status(tr!("No se pudo leer la skill {name}: {e}", "Could not read the skill {name}: {e}"), true);
                         return;
                     }
                 }
@@ -1138,7 +1142,7 @@ impl App {
             }
         }
         if self.cur().busy() {
-            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+            self.set_status(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"), true);
             return;
         }
         if let Some(cmd) = text.strip_prefix('!') {
@@ -1215,18 +1219,18 @@ impl App {
     /// The current chat has a model that can be asked; says why if not.
     fn model_ready(&mut self) -> bool {
         if self.cur().model.is_empty() {
-            self.set_status("Elige un modelo primero", true);
+            self.set_status(t("Elige un modelo primero", "Choose a model first"), true);
             self.open_picker();
             return false;
         }
         let provider = self.cur().provider.clone();
         let Some(pcfg) = self.cfg.provider(&provider) else {
-            self.set_status(format!("Proveedor desconocido: {provider}"), true);
+            self.set_status(tr!("Proveedor desconocido: {provider}", "Unknown provider: {provider}"), true);
             return false;
         };
         if !pcfg.is_ready() {
             let env = pcfg.api_key_env.clone().unwrap_or_default();
-            self.set_status(format!("Falta la API key de {provider}: exporta {env}"), true);
+            self.set_status(tr!("Falta la API key de {provider}: exporta {env}", "{provider}'s API key is missing: export {env}"), true);
             return false;
         }
         true
@@ -1248,13 +1252,13 @@ impl App {
     /// `/retry`: answer the last message again, maybe with another model.
     fn retry(&mut self) {
         if self.cur().busy() {
-            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+            self.set_status(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"), true);
             return;
         }
         let msgs = &self.cur().messages;
         let last = msgs.iter().rposition(|m| m.role == Role::User);
         let Some(at) = last.filter(|&i| !msgs[i].summary) else {
-            self.set_status("No hay ninguna respuesta que repetir", false);
+            self.set_status(t("No hay ninguna respuesta que repetir", "There is no answer to repeat"), false);
             return;
         };
         if !self.model_ready() {
@@ -1273,19 +1277,19 @@ impl App {
         self.selection = None;
         self.bring_to_front();
         self.start_run(self.current, false);
-        let note = if tools { " (lo que ya cambió en tus archivos no se deshace)" } else { "" };
-        self.set_status(format!("Repitiendo la respuesta{note}"), false);
+        let note = if tools { t(" (lo que ya cambió en tus archivos no se deshace)", " (what already changed in your files is not undone)") } else { "" };
+        self.set_status(tr!("Repitiendo la respuesta{note}", "Repeating the answer{note}"), false);
     }
 
     /// `/compact`: from here on the model gets a summary instead of the whole chat.
     fn compact(&mut self) {
         if self.cur().busy() {
-            self.set_status("Espera a que termine la respuesta (Esc para detener)", true);
+            self.set_status(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"), true);
         } else if !live(&self.cur().messages).iter().any(|m| m.role == Role::Assistant) {
-            self.set_status("Todavía no hay nada que resumir", false);
+            self.set_status(t("Todavía no hay nada que resumir", "There is nothing to summarize yet"), false);
         } else if self.model_ready() {
             self.start_run(self.current, true);
-            self.set_status("Resumiendo el chat…", false);
+            self.set_status(t("Resumiendo el chat…", "Summarizing the chat…"), false);
         }
     }
 
@@ -1314,6 +1318,22 @@ impl App {
         self.modal = Modal::None;
     }
 
+    /// `/language`: the other language, or the one named; it stays for next time.
+    fn set_language(&mut self, arg: &str) {
+        let other = if crate::lang::en() { crate::lang::Lang::Es } else { crate::lang::Lang::En };
+        let Some(l) = (if arg.trim().is_empty() { Some(other) } else { crate::lang::Lang::parse(arg) }) else {
+            return self.set_status(crate::tr!("Idioma desconocido: {arg} (es o en)", "Unknown language: {arg} (es or en)"), true);
+        };
+        crate::lang::set(l);
+        // Chats are drawn again, with their labels in the new language.
+        for s in &mut self.sessions {
+            s.rt.cache.clear();
+        }
+        self.state.language = l.code().into();
+        self.state.save();
+        self.set_status(t("Idioma: español", "Language: English"), false);
+    }
+
     fn slash_command(&mut self, text: &str) -> bool {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
@@ -1327,6 +1347,7 @@ impl App {
             "/retry" | "/reintentar" => self.retry(),
             "/compact" => self.compact(),
             "/theme" | "/tema" => self.modal = Modal::Theme,
+            "/language" | "/idioma" | "/lang" => self.set_language(arg),
             "/skills" => self.list_skills(),
             "/model" | "/models" => self.open_picker(),
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
@@ -1350,7 +1371,7 @@ impl App {
             "/quit" | "/exit" | "/salir" => self.quit = true,
             "/clear" => {
                 if self.cur().busy() {
-                    self.set_status("No se puede limpiar mientras responde", true);
+                    self.set_status(t("No se puede limpiar mientras responde", "Can't empty it while it answers"), true);
                 } else {
                     let s = self.cur_mut();
                     s.delete_images();
@@ -1375,16 +1396,19 @@ impl App {
         self.skills = skills::discover_in(&self.skills_dir);
         let dir = self.skills_dir.clone();
         let text = if self.skills.is_empty() {
-            format!(
+            tr!(
                 "No hay skills. Crea carpetas con un SKILL.md en {} (o enlaza las que ya tengas: \
                  ln -s ~/otra/carpeta/mi-skill {}/). Se usan escribiendo /nombre seguido de tu petición.",
+                "No skills. Make folders with a SKILL.md in {} (or link the ones you have: \
+                 ln -s ~/other/folder/my-skill {}/). Use one by typing /name and your request.",
                 dir.display(),
                 dir.display()
             )
         } else {
             let list: Vec<String> = self.skills.iter().map(|s| format!("/{}", s.name)).collect();
-            format!(
+            tr!(
                 "Skills en {}: {}. Escribe /nombre y tu petición para usar una (solo se carga en ese mensaje).",
+                "Skills in {}: {}. Type /name and your request to use one (it is loaded only for that message).",
                 dir.display(),
                 list.join(", ")
             )
@@ -1407,10 +1431,19 @@ impl App {
         let q = text[1..].to_lowercase();
         let all = COMMANDS
             .iter()
-            .map(|&(name, args, desc, kind)| SlashItem { name: name.into(), args, desc: desc.into(), kind })
+            .map(|&(name, args, es, en, kind)| {
+                let args = match args {
+                    "[proveedor]" => t(args, "[provider]"),
+                    "[nombre]" => t(args, "[name]"),
+                    "<pregunta>" => t(args, "<question>"),
+                    "<carpeta>" => t(args, "<folder>"),
+                    _ => args,
+                };
+                SlashItem { name: name.into(), args, desc: t(es, en).into(), kind }
+            })
             .chain(self.skills.iter().map(|s| SlashItem {
                 name: s.name.clone(),
-                args: "<petición>",
+                args: t("<petición>", "<request>"),
                 desc: s.description.clone(),
                 kind: SlashKind::Skill,
             }));
@@ -1532,9 +1565,9 @@ impl App {
                 let s = self.cur_mut();
                 s.cwd = dir;
                 s.save();
-                self.set_status(format!("Carpeta: {}", self.cwd.display()), false);
+                self.set_status(tr!("Carpeta: {}", "Folder: {}", self.cwd.display()), false);
             }
-            _ => self.set_status(format!("No existe la carpeta {target}"), true),
+            _ => self.set_status(tr!("No existe la carpeta {target}", "The folder {target} doesn't exist"), true),
         }
     }
 
@@ -1555,7 +1588,7 @@ impl App {
                 self.start_shell(&session, cmd, Some(pw));
                 return;
             }
-            self.set_status("Comprobando sudo…", false);
+            self.set_status(t("Comprobando sudo…", "Checking sudo…"), false);
             let tx = self.tx.clone();
             tokio::spawn(async move {
                 let needs_password = shell::sudo_needs_password().await;
@@ -1582,7 +1615,7 @@ impl App {
     fn start_shell(&mut self, session: &str, command: String, password: Option<String>) {
         let Some(idx) = self.sessions.iter().position(|s| s.id == session) else { return };
         if self.sessions[idx].busy() {
-            self.set_status("Ese chat está ocupado (Esc para detener)", true);
+            self.set_status(t("Ese chat está ocupado (Esc para detener)", "That chat is busy (Esc to stop)"), true);
             return;
         }
         let run = self.next_run;
@@ -1602,7 +1635,7 @@ impl App {
             let o = shell::run(&command, &cwd, password.as_deref(), |c| send(RunEvent::Delta(c))).await;
             let mut out = o.output;
             if o.timed_out {
-                out.push_str("\n[detenido: superó el límite de 30 minutos]");
+                out.push_str(t("\n[detenido: superó el límite de 30 minutos]", "\n[stopped: it went over the 30-minute limit]"));
             }
             send(RunEvent::ShellDone(Message::shell(&command, out, o.code)));
             send(RunEvent::Finished);
@@ -1630,7 +1663,7 @@ impl App {
         match k.code {
             KeyCode::Esc => {
                 self.modal = Modal::None;
-                self.set_status("Comando cancelado", false);
+                self.set_status(t("Comando cancelado", "Command cancelled"), false);
             }
             KeyCode::Enter => self.sudo_submit(),
             _ if p.checking => {}
@@ -1689,7 +1722,7 @@ impl App {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str("[detenido por el usuario]");
+            out.push_str(t("[detenido por el usuario]", "[stopped by the user]"));
             s.rt.stream = None;
             s.push(Message::shell(&cmd, out, None));
             s.save();
@@ -1703,7 +1736,7 @@ impl App {
             m.model = Some(s.model.clone());
             s.push(m);
         }
-        s.push(Message::notice("Detenido por el usuario", false));
+        s.push(Message::notice(t("Detenido por el usuario", "Stopped by the user"), false));
         s.save();
     }
 
@@ -1768,7 +1801,7 @@ impl App {
                     } else {
                         p.checking = false;
                         p.field.clear();
-                        p.error = Some("Contraseña incorrecta".into());
+                        p.error = Some(t("Contraseña incorrecta", "Wrong password").into());
                     }
                 }
             }
@@ -1824,7 +1857,7 @@ impl App {
                     Some(PendingApproval { call, args, reply, shown_at: Instant::now() });
                 if !is_current {
                     let t = s.display_title();
-                    self.set_status(format!("El chat «{t}» necesita tu aprobación"), true);
+                    self.set_status(tr!("El chat «{t}» necesita tu aprobación", "The chat “{t}” needs your approval"), true);
                 }
             }
             RunEvent::Notice(text, err) => {
@@ -1842,7 +1875,7 @@ impl App {
                 if !is_current {
                     s.rt.unread = true;
                     let t = s.display_title();
-                    self.set_status(format!("«{t}» terminó"), false);
+                    self.set_status(tr!("«{t}» terminó", "“{t}” finished"), false);
                 }
                 if name {
                     self.request_title(idx, false);
@@ -1857,7 +1890,7 @@ impl App {
         }
         let via = clipboard::copy(text);
         let n = text.chars().count();
-        self.set_status(format!("Copiado: {n} caracteres ({via})"), false);
+        self.set_status(tr!("Copiado: {n} caracteres ({via})", "Copied: {n} characters ({via})"), false);
     }
 
     // ── input events ────────────────────────────────────────────────────────
@@ -1908,7 +1941,7 @@ impl App {
             if images::is_image_path(&p) {
                 match images::store_file(&p) {
                     Ok(stored) => self.attach_image(stored),
-                    Err(e) => self.set_status(format!("No se pudo adjuntar {}: {e}", p.display()), true),
+                    Err(e) => self.set_status(tr!("No se pudo adjuntar {}: {e}", "Could not attach {}: {e}", p.display()), true),
                 }
             } else {
                 let shown = p.strip_prefix(&self.cwd).map(|r| r.to_path_buf()).unwrap_or(p.clone());
@@ -1927,10 +1960,10 @@ impl App {
         match images::read_clipboard() {
             images::Clip::Image(bytes) => match images::store(&bytes) {
                 Ok(p) => self.attach_image(p),
-                Err(e) => self.set_status(format!("No se pudo pegar la imagen: {e}"), true),
+                Err(e) => self.set_status(tr!("No se pudo pegar la imagen: {e}", "Could not paste the image: {e}"), true),
             },
             images::Clip::Text(t) if !t.is_empty() => self.paste(&t),
-            _ => self.set_status("El portapapeles está vacío (o no se puede leer)", false),
+            _ => self.set_status(t("El portapapeles está vacío (o no se puede leer)", "The clipboard is empty (or can't be read)"), false),
         }
     }
 
@@ -1943,7 +1976,7 @@ impl App {
         self.pending_images.push(path);
         let n = self.pending_images.len();
         self.insert_spaced(&images::placeholder(n));
-        self.set_status(format!("Imagen #{n} adjuntada ({size}) · el modelo debe aceptar imágenes"), false);
+        self.set_status(tr!("Imagen #{n} adjuntada ({size}) · el modelo debe aceptar imágenes", "Image #{n} attached ({size}) · the model must accept images"), false);
     }
 
     /// Insert a token with a space before it (if needed) and after it.
@@ -2090,7 +2123,7 @@ impl App {
                 } else if !self.input.is_empty() {
                     self.input.clear();
                 } else {
-                    self.set_status("Pulsa Ctrl+Q para salir", false);
+                    self.set_status(t("Pulsa Ctrl+Q para salir", "Press Ctrl+Q to quit"), false);
                 }
             }
             // Alt+V too: Windows Terminal keeps Ctrl+V, and pastes nothing for an image.
@@ -3058,6 +3091,40 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn english() {
+        use crate::lang::{self, Lang};
+        let mut app = app_with_chats(&["uno"]);
+        let mut term = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        // /language without a name goes to the other one, and is kept for next time.
+        app.slash_command("/language");
+        assert!(lang::en() && app.state.language == "en");
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Write a message") && screen.contains("? help") && screen.contains("context –/32k"), "{screen}");
+        assert!(!screen.contains("Escribe") && !screen.contains("ayuda"), "{screen}");
+        assert_eq!(app.status_text().map(|s| s.0), Some("Language: English".into()));
+        // A message with data, and the help.
+        app.set_agent_mode(AgentMode::Auto);
+        assert!(app.status_text().is_some_and(|(t, _)| t == "Agent · Auto: edits and runs commands without asking"));
+        key(&mut app, KeyCode::F(1));
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("Help · synapsis") && screen.contains("Rename the chat") && screen.contains("/language"));
+        key(&mut app, KeyCode::Esc);
+        // The commands menu, with their arguments in English.
+        typ(&mut app, "/con");
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("/connect [provider]") && screen.contains("Add a provider"), "{screen}");
+        app.input.clear();
+        // And back: by name too.
+        app.slash_command("/idioma es");
+        assert!(!lang::en() && app.state.language == "es");
+        assert!(draw(&mut term, &mut app).contains("Escribe un mensaje"));
+        app.slash_command("/language fr");
+        assert!(app.status_text().is_some_and(|(t, err)| err && t.contains("fr")));
+        lang::set(Lang::Es);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::agent::AppEvent;
 use crate::app::{App, Modal, ModelList, Picker};
 use crate::config::{Auth, ProviderConfig, ProviderKind};
+use crate::lang::t;
 use crate::llm::Client;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,26 @@ const fn local(id: &'static str, label: &'static str, kind: ProviderKind, url: &
         fetch: true,
         edit_name: false,
         edit_url: true,
+    }
+}
+
+/// What the list shows for a preset, in the current language.
+pub fn label(p: &Preset) -> &'static str {
+    match p.label {
+        "Ollama (este equipo)" => t(p.label, "Ollama (this computer)"),
+        "Ollama en otra máquina" => t(p.label, "Ollama on another machine"),
+        "Otro compatible con OpenAI" => t(p.label, "Other OpenAI-compatible"),
+        "Otro compatible con Anthropic" => t(p.label, "Other Anthropic-compatible"),
+        other => other,
+    }
+}
+
+/// The group of a preset, in the current language.
+pub fn group(p: &Preset) -> &'static str {
+    match p.group {
+        "nube" => t(p.group, "cloud"),
+        "personalizado" => t(p.group, "custom"),
+        other => other,
     }
 }
 
@@ -181,8 +202,10 @@ pub fn filtered(filter: &str) -> Vec<usize> {
         .filter(|(_, p)| {
             f.is_empty()
                 || p.label.to_lowercase().contains(&f)
+                || label(p).to_lowercase().contains(&f)
                 || p.id.contains(&f)
                 || p.group.contains(&f)
+                || group(p).contains(&f)
         })
         .map(|(i, _)| i)
         .collect()
@@ -283,19 +306,19 @@ impl App {
         let Step::Field(f) = c.step.clone() else { return };
         let v = c.field.trim().to_string();
         let err = match f {
-            Field::Name if v.is_empty() => Some("Escribe un nombre".to_string()),
-            Field::Name if v.contains(['/', ' ']) => Some("El nombre no puede tener espacios ni «/»".into()),
+            Field::Name if v.is_empty() => Some(t("Escribe un nombre", "Write a name").to_string()),
+            Field::Name if v.contains(['/', ' ']) => Some(t("El nombre no puede tener espacios ni «/»", "The name can't have spaces or \"/\"").into()),
             Field::Name
                 if self.cfg.provider(&v).is_some_and(|p| p.kind != c.preset().kind) =>
             {
-                Some(format!("Ya existe un proveedor «{v}» de otro tipo; usa otro nombre"))
+                Some(crate::tr!("Ya existe un proveedor «{v}» de otro tipo; usa otro nombre", "There is already a provider “{v}” of another kind; use another name"))
             }
             Field::Url if !(v.starts_with("http://") || v.starts_with("https://")) || v.len() < 10 => {
-                Some("La URL debe empezar por http:// o https://".into())
+                Some(t("La URL debe empezar por http:// o https://", "The URL must start with http:// or https://").into())
             }
             Field::Key if v.is_empty() && c.preset().key == KeyNeed::Required && !c.env_key_set() => {
                 let has_saved = self.cfg.provider(&c.name).is_some_and(|p| p.saved_key.is_some());
-                (!has_saved).then(|| "Pega tu API key (Ctrl+Shift+V o clic central)".into())
+                (!has_saved).then(|| t("Pega tu API key (Ctrl+Shift+V o clic central)", "Paste your API key (Ctrl+Shift+V or middle click)").into())
             }
             _ => None,
         };
@@ -362,7 +385,7 @@ impl App {
             let client = Client::new(cand);
             let result = tokio::time::timeout(Duration::from_secs(20), client.list_models())
                 .await
-                .map_err(|_| "la conexión tardó demasiado (20 s)".to_string())
+                .map_err(|_| t("la conexión tardó demasiado (20 s)", "the connection took too long (20 s)").to_string())
                 .and_then(|r| r.map_err(|e| format!("{e:#}")));
             let _ = tx.send(AppEvent::ConnectTest { attempt, result });
         });

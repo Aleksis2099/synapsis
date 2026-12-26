@@ -157,11 +157,7 @@ pub fn summarize(name: &str, args: &Value) -> String {
             let p = s(args, "path");
             if p.is_empty() { ".".into() } else { p.into() }
         }
-        "write_file" => format!(
-            "{} ({} líneas)",
-            s(args, "path"),
-            s(args, "content").lines().count()
-        ),
+        "write_file" => crate::tr!("{} ({} líneas)", "{} ({} lines)", s(args, "path"), s(args, "content").lines().count()),
         _ => s(args, "path").to_string(),
     }
 }
@@ -185,7 +181,7 @@ pub fn preview(name: &str, args: &Value) -> Vec<(PreviewKind, String)> {
             }
         }
         "edit_file" => {
-            out.push((Dim, format!("Archivo: {}", s(args, "path"))));
+            out.push((Dim, crate::tr!("Archivo: {}", "File: {}", s(args, "path"))));
             for l in s(args, "old_string").lines() {
                 out.push((Del, format!("- {l}")));
             }
@@ -193,11 +189,11 @@ pub fn preview(name: &str, args: &Value) -> Vec<(PreviewKind, String)> {
                 out.push((Add, format!("+ {l}")));
             }
             if args.get("replace_all").and_then(Value::as_bool) == Some(true) {
-                out.push((Dim, "(todas las apariciones)".into()));
+                out.push((Dim, crate::lang::t("(todas las apariciones)", "(every occurrence)").into()));
             }
         }
         "write_file" => {
-            out.push((Dim, format!("Archivo: {}", s(args, "path"))));
+            out.push((Dim, crate::tr!("Archivo: {}", "File: {}", s(args, "path"))));
             for l in s(args, "content").lines() {
                 out.push((Add, format!("+ {l}")));
             }
@@ -219,8 +215,9 @@ fn truncate_middle(text: String) -> String {
     while !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    format!(
+    crate::tr!(
         "{}\n\n[… {} bytes omitidos …]\n\n{}",
+        "{}\n\n[… {} bytes left out …]\n\n{}",
         &text[..head_end],
         tail_start - head_end,
         &text[tail_start..]
@@ -252,7 +249,7 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
     let path = resolve(cwd, s(args, "path"));
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.iter().take(8000).any(|&b| b == 0) {
-        return Err(format!("{} parece un archivo binario", path.display()));
+        return Err(crate::tr!("{} parece un archivo binario", "{} looks like a binary file", path.display()));
     }
     let text = String::from_utf8_lossy(&bytes);
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
@@ -264,10 +261,11 @@ fn read_file(args: &Value, cwd: &Path) -> Result<String, String> {
         out.push_str(&format!("{:>6}\t{}\n", i + 1, line));
     }
     if total == 0 {
-        out.push_str("(archivo vacío)");
+        out.push_str(crate::lang::t("(archivo vacío)", "(empty file)"));
     } else if offset - 1 + limit < total {
-        out.push_str(&format!(
+        out.push_str(&crate::tr!(
             "… ({} líneas más; usa offset para seguir leyendo)",
+            "… ({} more lines; use offset to keep reading)",
             total - (offset - 1 + limit)
         ));
     }
@@ -286,9 +284,10 @@ fn write_file(args: &Value, cwd: &Path) -> Result<String, String> {
     }
     let existed = path.exists();
     std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(format!(
+    Ok(crate::tr!(
         "{} {} ({} líneas, {} bytes)",
-        if existed { "Sobrescrito" } else { "Creado" },
+        "{} {} ({} lines, {} bytes)",
+        if existed { crate::lang::t("Sobrescrito", "Overwrote") } else { crate::lang::t("Creado", "Created") },
         path.display(),
         content.lines().count(),
         content.len()
@@ -319,7 +318,7 @@ fn edit_file(args: &Value, cwd: &Path) -> Result<String, String> {
     }
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
     std::fs::write(&path, updated).map_err(|e| e.to_string())?;
-    Ok(format!("Editado {} ({} reemplazo(s))", path.display(), if all { count } else { 1 }))
+    Ok(crate::tr!("Editado {} ({} reemplazo(s))", "Edited {} ({} replacement(s))", path.display(), if all { count } else { 1 }))
 }
 
 fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
@@ -337,10 +336,10 @@ fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
     entries.truncate(500);
     let mut out = entries.join("\n");
     if total > 500 {
-        out.push_str(&format!("\n… ({} entradas más)", total - 500));
+        out.push_str(&crate::tr!("\n… ({} entradas más)", "\n… ({} more entries)", total - 500));
     }
     if out.is_empty() {
-        out = "(directorio vacío)".into();
+        out = crate::lang::t("(directorio vacío)", "(empty directory)").into();
     }
     Ok(out)
 }
@@ -363,13 +362,13 @@ fn glob(args: &Value, cwd: &Path) -> Result<String, String> {
         if matcher.is_match(rel) {
             out.push(rel.display().to_string());
             if out.len() >= 500 {
-                out.push("… (resultados truncados a 500)".into());
+                out.push(crate::lang::t("… (resultados truncados a 500)", "… (results cut at 500)").into());
                 break;
             }
         }
     }
     if out.is_empty() {
-        return Ok("Sin coincidencias".into());
+        return Ok(crate::lang::t("Sin coincidencias", "No matches").into());
     }
     Ok(out.join("\n"))
 }
@@ -410,14 +409,14 @@ fn grep(args: &Value, cwd: &Path) -> Result<String, String> {
                 let line: String = line.trim_end().chars().take(300).collect();
                 out.push(format!("{}:{}: {}", rel.display(), i + 1, line));
                 if out.len() >= 300 {
-                    out.push("… (resultados truncados a 300)".into());
+                    out.push(crate::lang::t("… (resultados truncados a 300)", "… (results cut at 300)").into());
                     break 'files;
                 }
             }
         }
     }
     if out.is_empty() {
-        return Ok("Sin coincidencias".into());
+        return Ok(crate::lang::t("Sin coincidencias", "No matches").into());
     }
     Ok(out.join("\n"))
 }
@@ -438,9 +437,9 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
         .env("GIT_PAGER", "cat")
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("no se pudo ejecutar {}: {e}", crate::shell::NAME))?;
+        .map_err(|e| crate::tr!("no se pudo ejecutar {}: {e}", "could not run {}: {e}", crate::shell::NAME))?;
     match tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await {
-        Err(_) => Err(format!("El comando superó el tiempo límite de {secs}s y se detuvo")),
+        Err(_) => Err(crate::tr!("El comando superó el tiempo límite de {secs}s y se detuvo", "The command went over the {secs}s time limit and was stopped")),
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok(out)) => {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -452,7 +451,7 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
                 text.push_str("[stderr]\n");
                 text.push_str(&err);
             }
-            let code = out.status.code().map(|c| c.to_string()).unwrap_or("señal".into());
+            let code = out.status.code().map(|c| c.to_string()).unwrap_or(crate::lang::t("señal", "signal").into());
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }

@@ -1,5 +1,16 @@
 # Cambios
 
+## 0.13.0 — 2026-12-26
+
+- synapsis está en español o en inglés. Al instalarlo por primera vez, el instalador pregunta el
+  idioma y sugiere el del sistema; una actualización mantiene el que había. `/language` (o
+  `/idioma`) lo cambia al momento y `syn --language en|es` desde la terminal.
+- Todo está traducido: pantallas, avisos, ayuda, `syn --help`, los comentarios de `config.toml`, los
+  dos instaladores y un `README.en.md`.
+- La ayuda (F1) es tan ancha como su contenido y ya no corta las descripciones largas.
+- El nombre automático del chat sale en el idioma en que escribes: antes, a veces salía en español
+  aunque escribieras en inglés.
+
 ## 0.12.0 — 2026-12-26
 
 - Las tablas que escribe el modelo se dibujan con bordes y columnas alineadas, con negritas y código

@@ -130,7 +130,7 @@ impl Session {
     }
 
     pub fn display_title(&self) -> String {
-        if self.title.is_empty() { "Nuevo chat".into() } else { self.title.clone() }
+        if self.title.is_empty() { crate::lang::t("Nuevo chat", "New chat").into() } else { self.title.clone() }
     }
 
     /// It has messages, or a name or group chosen by the user.

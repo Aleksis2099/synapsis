@@ -128,7 +128,7 @@ pub fn build_context(tags: &[String], cwd: &Path) -> (String, Vec<String>) {
             }
         };
         if bytes.iter().take(8000).any(|&b| b == 0) {
-            warnings.push(format!("@{tag} es binario: no se envía"));
+            warnings.push(crate::tr!("@{tag} es binario: no se envía", "@{tag} is binary: not sent"));
             body.push_str(&format!("<file path=\"{tag}\">(binary file, not included)</file>\n"));
             continue;
         }
@@ -142,7 +142,7 @@ pub fn build_context(tags: &[String], cwd: &Path) -> (String, Vec<String>) {
             }
             text.truncate(cut);
             note = format!("\n[… truncated: only the first {} KB are included]", cut / 1024);
-            warnings.push(format!("@{tag} es grande: se envían los primeros {} KB", cut / 1024));
+            warnings.push(crate::tr!("@{tag} es grande: se envían los primeros {} KB", "@{tag} is big: only its first {} KB are sent", cut / 1024));
         }
         total += text.len();
         body.push_str(&format!("<file path=\"{tag}\">\n{}{note}\n</file>\n", text.trim_end()));

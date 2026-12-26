@@ -260,10 +260,10 @@ pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, o
 
     let open_code = |out: &mut Rendered, lang: &str| -> usize {
         let mut l = gutter.to_vec();
-        let label = if lang.is_empty() { "código".to_string() } else { lang.to_string() };
+        let label = if lang.is_empty() { crate::lang::t("código", "code").to_string() } else { lang.to_string() };
         l.push(Span::styled(format!("╭─ {label} "), fg(FAINT)));
         let x = gw + str_w(&label) + 4;
-        l.push(Span::styled("⧉ copiar", fg(DIM)));
+        l.push(Span::styled(crate::lang::t("⧉ copiar", "⧉ copy"), fg(DIM)));
         out.push(Line::from(l));
         x
     };
@@ -291,7 +291,7 @@ pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, o
                 out.hits.push(LineHit {
                     line: out.lines.len() - 1,
                     x0: x as u16,
-                    x1: (x + 8) as u16,
+                    x1: (x + str_w(crate::lang::t("⧉ copiar", "⧉ copy"))) as u16,
                     hit: Hit::Copy(String::new()),
                 });
             } else {

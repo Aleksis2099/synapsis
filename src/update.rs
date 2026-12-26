@@ -5,6 +5,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+
+use crate::tr;
 use tokio::io::AsyncWriteExt;
 
 const INSTALLER: &str = if cfg!(windows) {
@@ -20,13 +22,19 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub async fn run() -> Result<()> {
     let latest = latest_version(get(LATEST).await?.url().path())?;
     match compare(&latest, CURRENT)? {
-        Ordering::Equal => println!("Ya tienes la última versión: synapsis {CURRENT}"),
-        Ordering::Less => println!("Tu versión ({CURRENT}) es más nueva que la de GitHub ({latest}). No se cambia nada."),
+        Ordering::Equal => println!("{}", tr!("Ya tienes la última versión: synapsis {CURRENT}", "You already have the latest version: synapsis {CURRENT}")),
+        Ordering::Less => println!(
+            "{}",
+            tr!(
+                "Tu versión ({CURRENT}) es más nueva que la de GitHub ({latest}). No se cambia nada.",
+                "Your version ({CURRENT}) is newer than GitHub's ({latest}). Nothing changes."
+            )
+        ),
         Ordering::Greater => {
-            println!("Actualizando synapsis {CURRENT} → {latest}\n");
+            println!("{}\n", tr!("Actualizando synapsis {CURRENT} → {latest}", "Updating synapsis {CURRENT} → {latest}"));
             // Downloaded whole before running it, so a cut connection can't run half a script.
             install(&get(INSTALLER).await?.text().await?).await?;
-            println!("Novedades: https://github.com/Aleksis2099/synapsis/blob/main/CHANGELOG.md");
+            println!("{} https://github.com/Aleksis2099/synapsis/blob/main/CHANGELOG.md", crate::lang::t("Novedades:", "What's new (in Spanish):"));
         }
     }
     Ok(())
@@ -35,7 +43,7 @@ pub async fn run() -> Result<()> {
 async fn get(url: &str) -> Result<reqwest::Response> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
     let get = async { http.get(url).send().await?.error_for_status() };
-    get.await.with_context(|| format!("no se pudo consultar {url}"))
+    get.await.with_context(|| tr!("no se pudo consultar {url}", "could not reach {url}"))
 }
 
 async fn install(script: &str) -> Result<()> {
@@ -57,26 +65,26 @@ async fn install(script: &str) -> Result<()> {
     {
         cmd.env("SYNAPSIS_PREFIX", prefix);
     }
-    let mut child = cmd.spawn().with_context(|| format!("no se pudo ejecutar {shell}"))?;
+    let mut child = cmd.spawn().with_context(|| tr!("no se pudo ejecutar {shell}", "could not run {shell}"))?;
     let sent = match child.stdin.take() {
         Some(mut stdin) => stdin.write_all(script.as_bytes()).await,
         None => Ok(()),
     };
     if !child.wait().await?.success() {
-        bail!("la actualización no terminó; sigues con synapsis {CURRENT}");
+        bail!("{}", tr!("la actualización no terminó; sigues con synapsis {CURRENT}", "the update didn't finish; you still have synapsis {CURRENT}"));
     }
     Ok(sent?)
 }
 
 /// Version in the path of the latest release.
 fn latest_version(path: &str) -> Result<String> {
-    let (_, v) = path.rsplit_once("/releases/tag/v").context("todavía no hay ninguna versión publicada en GitHub")?;
+    let (_, v) = path.rsplit_once("/releases/tag/v").context(crate::lang::t("todavía no hay ninguna versión publicada en GitHub", "there is no version published on GitHub yet"))?;
     Ok(v.to_string())
 }
 
 fn compare(a: &str, b: &str) -> Result<Ordering> {
     let parts = |v: &str| v.split('.').map(str::parse).collect::<Result<Vec<u64>, _>>();
-    let parse = |v: &str| parts(v).with_context(|| format!("versión no válida: {v}"));
+    let parse = |v: &str| parts(v).with_context(|| tr!("versión no válida: {v}", "invalid version: {v}"));
     Ok(parse(a)?.cmp(&parse(b)?))
 }
 

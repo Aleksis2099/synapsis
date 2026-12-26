@@ -176,7 +176,7 @@ pub async fn run(
             Ok(a) => Some(a),
             Err(e) => {
                 return Outcome {
-                    output: format!("no se pudo preparar sudo: {e}"),
+                    output: crate::tr!("no se pudo preparar sudo: {e}", "could not prepare sudo: {e}"),
                     code: None,
                     timed_out: false,
                 };
@@ -207,7 +207,7 @@ pub async fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Outcome { output: format!("no se pudo ejecutar {NAME}: {e}"), code: None, timed_out: false };
+            return Outcome { output: crate::tr!("no se pudo ejecutar {NAME}: {e}", "could not run {NAME}: {e}"), code: None, timed_out: false };
         }
     };
     let mut out = child.stdout.take().expect("stdout");

@@ -376,7 +376,7 @@ pub fn error_text(text: &str) -> String {
     }
     let t = text.trim();
     if t.is_empty() {
-        "(respuesta vacía)".into()
+        crate::lang::t("(respuesta vacía)", "(empty answer)").into()
     } else {
         t.chars().take(500).collect()
     }

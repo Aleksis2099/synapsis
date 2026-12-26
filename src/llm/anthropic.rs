@@ -75,7 +75,7 @@ pub(super) fn to_wire(history: &[Message], has_tools: bool) -> Vec<Value> {
                         b.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input}));
                     }
                     if b.is_empty() {
-                        b.push(text_block("(sin contenido)"));
+                        b.push(text_block("(no content)"));
                     }
                     ("assistant", b)
                 }
@@ -85,7 +85,7 @@ pub(super) fn to_wire(history: &[Message], has_tools: bool) -> Vec<Value> {
                 vec![json!({
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": if m.content.is_empty() { "(sin salida)" } else { m.content.as_str() },
+                    "content": if m.content.is_empty() { "(no output)" } else { m.content.as_str() },
                     "is_error": m.is_error,
                 })],
             ),
@@ -229,7 +229,7 @@ pub async fn stream(
                 bail!(
                     "{}: {}",
                     e["type"].as_str().unwrap_or("error"),
-                    e["message"].as_str().unwrap_or("error de la API")
+                    e["message"].as_str().unwrap_or(crate::lang::t("error de la API", "API error"))
                 );
             }
             _ => {}

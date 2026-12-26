@@ -5,6 +5,7 @@ mod config;
 mod connect;
 mod images;
 mod input;
+mod lang;
 mod llm;
 mod markdown;
 mod mentions;
@@ -30,7 +31,7 @@ use crossterm::execute;
 use crate::app::{App, StartOptions};
 use crate::config::{Config, Mode};
 
-const HELP: &str = "synapsis (syn) — chat y agentes de IA en la terminal
+const HELP_ES: &str = "synapsis (syn) — chat y agentes de IA en la terminal
 
 Uso: syn [opciones]
      syn update            Actualizar a la última versión de GitHub
@@ -41,9 +42,30 @@ Uso: syn [opciones]
   -C, --dir CARPETA        Carpeta de trabajo del agente
   -c, --config ARCHIVO     Archivo de configuración alternativo
       --config-path        Mostrar la ruta de la configuración y salir
+      --language es|en     Idioma de synapsis (español o inglés)
   -V, --version            Mostrar la versión
   -h, --help               Mostrar esta ayuda
 ";
+
+const HELP_EN: &str = "synapsis (syn) — AI chat and agents in the terminal
+
+Usage: syn [options]
+       syn update            Update to the latest version from GitHub
+
+  -r, --resume             Choose an earlier chat to continue (Enter: the last one)
+  -a, --agent              Start in agent mode
+  -m, --model PROV/MODEL   Starting model, e.g. ollama/qwen3:8b or anthropic/claude-opus-5-5
+  -C, --dir FOLDER         The agent's working folder
+  -c, --config FILE        Another configuration file
+      --config-path        Show the path of the configuration and quit
+      --language es|en     synapsis's language (Spanish or English)
+  -V, --version            Show the version
+  -h, --help               Show this help
+";
+
+fn help() -> &'static str {
+    lang::t(HELP_ES, HELP_EN)
+}
 
 struct Args {
     opts: StartOptions,
@@ -57,7 +79,7 @@ fn parse_args() -> Result<Option<Args>> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => {
-                print!("{HELP}");
+                print!("{}", help());
                 return Ok(None);
             }
             "-V" | "--version" => {
@@ -68,16 +90,26 @@ fn parse_args() -> Result<Option<Args>> {
                 println!("{}", config::config_path().display());
                 return Ok(None);
             }
+            "--language" => {
+                let v = it.next().unwrap_or_default();
+                let l = lang::Lang::parse(&v).with_context(|| tr!("idioma desconocido: {v} (es o en)", "unknown language: {v} (es or en)"))?;
+                let mut state = config::State::load();
+                state.language = l.code().into();
+                state.save();
+                lang::set(l);
+                println!("{}", lang::t("synapsis estará en español", "synapsis will be in English"));
+                return Ok(None);
+            }
             "-r" | "--resume" | "--continue" => args.opts.resume = true,
             "-a" | "--agent" => args.opts.mode = Some(Mode::Agent),
             "-m" | "--model" => {
-                let v = it.next().context("falta el valor de --model")?;
-                let (p, m) = v.split_once('/').context("--model debe ser PROVEEDOR/MODELO")?;
+                let v = it.next().with_context(|| lang::t("falta el valor de --model", "--model needs a value"))?;
+                let (p, m) = v.split_once('/').with_context(|| lang::t("--model debe ser PROVEEDOR/MODELO", "--model must be PROVIDER/MODEL"))?;
                 args.opts.model = Some((p.to_string(), m.to_string()));
             }
-            "-C" | "--dir" => args.dir = Some(it.next().context("falta la carpeta")?.into()),
-            "-c" | "--config" => args.config = Some(it.next().context("falta el archivo")?.into()),
-            other => bail!("opción desconocida: {other}\n\n{HELP}"),
+            "-C" | "--dir" => args.dir = Some(it.next().with_context(|| lang::t("falta la carpeta", "the folder is missing"))?.into()),
+            "-c" | "--config" => args.config = Some(it.next().with_context(|| lang::t("falta el archivo", "the file is missing"))?.into()),
+            other => bail!("{}\n\n{}", tr!("opción desconocida: {other}", "unknown option: {other}"), help()),
         }
     }
     Ok(Some(args))
@@ -94,13 +126,15 @@ fn restore_terminal(kb: bool) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let chosen = lang::Lang::parse(&config::State::load().language);
+    lang::set(chosen.unwrap_or_else(lang::Lang::detect));
     if std::env::args().nth(1).as_deref() == Some("update") {
         return update::run().await;
     }
     config::migrate_from_aitui();
     let Some(args) = parse_args()? else { return Ok(()) };
     if let Some(dir) = &args.dir {
-        std::env::set_current_dir(dir).with_context(|| format!("no se pudo entrar en {}", dir.display()))?;
+        std::env::set_current_dir(dir).with_context(|| tr!("no se pudo entrar en {}", "could not enter {}", dir.display()))?;
     }
     let cfg = Config::load(args.config)?;
     let cwd = std::env::current_dir()?;

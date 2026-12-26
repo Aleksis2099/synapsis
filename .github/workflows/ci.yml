@@ -65,7 +65,11 @@ jobs:
       # It installs the one for this machine.
       - name: El instalador lo descarga y lo instala
         if: runner.os != 'Windows'
-        run: /bin/bash < install.sh && out/bin/syn --version
+        run: |
+          SYN_LANG=en /bin/bash < install.sh && out/bin/syn --version
+          # An update keeps the language it had.
+          /bin/bash < install.sh | grep 'Downloading synapsis' >/dev/null
+          out/bin/syn --help | grep 'AI chat' >/dev/null
         env:
           SYNAPSIS_RELEASES: file://${{ github.workspace }}
           SYNAPSIS_PREFIX: ${{ github.workspace }}/out
@@ -76,11 +80,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $env:SYN_LANG = 'en'
           Get-Content install.ps1 -Raw | Invoke-Expression
           out\bin\syn.exe --version
+          Remove-Item env:SYN_LANG
           powershell -NoProfile -Command "Get-Content install.ps1 -Raw -Encoding UTF8 | Invoke-Expression"
           if ($LASTEXITCODE) { exit 1 }
           out\bin\syn.exe --version
+          # The language chosen the first time stays.
+          if (-not ((out\bin\syn.exe --help) -match 'AI chat')) { throw 'synapsis is not in English' }
         env:
           SYNAPSIS_RELEASES: file://${{ github.workspace }}
           SYNAPSIS_PREFIX: ${{ github.workspace }}\out

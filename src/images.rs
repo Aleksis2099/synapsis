@@ -47,10 +47,10 @@ pub fn dir() -> PathBuf {
 /// Save image bytes and return the stored file's path.
 pub fn store(bytes: &[u8]) -> Result<PathBuf> {
     let Some(mime) = sniff(bytes) else {
-        bail!("formato no soportado (usa PNG, JPEG, WebP o GIF)");
+        bail!("{}", crate::lang::t("formato no soportado (usa PNG, JPEG, WebP o GIF)", "format not supported (use PNG, JPEG, WebP or GIF)"));
     };
     if bytes.len() > MAX_BYTES {
-        bail!("la imagen pesa {} MB (máximo 20 MB)", bytes.len() / (1024 * 1024));
+        bail!("{}", crate::tr!("la imagen pesa {} MB (máximo 20 MB)", "the image weighs {} MB (20 MB at most)", bytes.len() / (1024 * 1024)));
     }
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
@@ -68,7 +68,7 @@ pub fn store(bytes: &[u8]) -> Result<PathBuf> {
 pub fn store_file(path: &Path) -> Result<PathBuf> {
     let meta = std::fs::metadata(path)?;
     if meta.len() as usize > MAX_BYTES {
-        bail!("la imagen pesa {} MB (máximo 20 MB)", meta.len() / (1024 * 1024));
+        bail!("{}", crate::tr!("la imagen pesa {} MB (máximo 20 MB)", "the image weighs {} MB (20 MB at most)", meta.len() / (1024 * 1024)));
     }
     store(&std::fs::read(path)?)
 }
@@ -84,7 +84,7 @@ pub fn size_label(path: &str) -> String {
     match std::fs::metadata(path) {
         Ok(m) if m.len() >= 1024 * 1024 => format!("{:.1} MB", m.len() as f64 / (1024.0 * 1024.0)),
         Ok(m) => format!("{} KB", m.len().div_ceil(1024)),
-        Err(_) => "no disponible".into(),
+        Err(_) => crate::lang::t("no disponible", "not available").into(),
     }
 }
 
@@ -95,7 +95,7 @@ pub fn is_image_path(p: &Path) -> bool {
 
 /// The placeholder put in the input for the n-th pasted image (1-based).
 pub fn placeholder(n: usize) -> String {
-    format!("[Imagen #{n}]")
+    crate::tr!("[Imagen #{n}]", "[Image #{n}]")
 }
 
 // ── preview ──────────────────────────────────────────────────────────────────

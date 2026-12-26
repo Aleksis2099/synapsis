@@ -12,6 +12,8 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 ![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
 ![Linux, macOS y Windows](https://img.shields.io/badge/plataforma-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey.svg)
 
+**Español** · [English](README.en.md)
+
 </div>
 
 ```
@@ -51,8 +53,10 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
   organizarlos en **grupos** con nombre y color (`F3`). El modelo les pone **nombre** según el tema.
 - **Cada chat recuerda su carpeta**, así el agente siempre trabaja en el proyecto correcto.
 - **Indicador de contexto** abajo a la derecha: cuánto del contexto del modelo ocupa el chat.
+- **Tablas** dibujadas con bordes y columnas alineadas.
 - **`/compact`** resume los chats largos y **`/retry`** repite la última respuesta.
 - **Temas** con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro.
+- **En español o en inglés**: el instalador te pregunta y `/language` lo cambia.
 - **Claves de API** guardadas solo en tu equipo, que solo tu usuario puede leer.
 - **`syn update`** actualiza a la última versión.
 
@@ -67,6 +71,8 @@ curl -fsSL https://raw.githubusercontent.com/Aleksis2099/synapsis/main/install.s
 Descarga el programa ya compilado, deja el comando **`syn`** en `~/.local/bin` y te avisa si esa
 carpeta no está en tu `PATH`. No necesita `sudo` ni Rust. Hay programa para Linux x86_64, Mac con
 chip Apple y Mac Intel; en otros equipos, como Linux ARM, el instalador lo compila.
+
+La primera vez te pregunta en qué idioma lo quieres (español o inglés).
 
 En macOS está **en pruebas**: si algo falla, cuéntalo en
 [Issues](https://github.com/Aleksis2099/synapsis/issues). Dos detalles:
@@ -119,6 +125,7 @@ sirve `cargo install --path .`, que deja `syn` en `~/.cargo/bin`.
 | `./install.sh --purge` | Quita el programa y borra también configuración, claves y chats |
 
 Sin descargar el repositorio: `curl -fsSL …/install.sh | bash -s -- --searxng`, con la dirección de arriba.
+`SYN_LANG=es` (o `en`) elige el idioma sin preguntar.
 
 ### Actualizar
 
@@ -209,7 +216,19 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+
+## Idioma
+
+synapsis está en español o en inglés. Al instalarlo por primera vez, el instalador te pregunta cuál
+quieres y te sugiere el de tu sistema. Después:
+
+- **`/language`** (o `/idioma`) cambia al otro idioma al momento; `/language en` o `/language es`
+  elige uno.
+- **`syn --language en`** lo cambia desde la terminal.
+
+Se guarda para la próxima vez. El modelo te responde en el idioma en que le escribas, sea cual sea el
+de synapsis.
 
 ## Chats largos y respuestas repetidas
 
@@ -399,6 +418,7 @@ src/
   images.rs    imágenes y portapapeles    mentions.rs  @archivo
   web.rs       /web                       skills.rs    skills
   session.rs   chats                      config.rs    configuración
+  lang.rs      español e inglés
   llm/         openai.rs, anthropic.rs, ollama.rs, sse.rs
 ```
 

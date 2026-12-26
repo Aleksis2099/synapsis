@@ -111,8 +111,8 @@ pub enum RunEvent {
 
 pub enum AppEvent {
     Run { session: String, run: u64, ev: RunEvent },
-    Models { provider: String, result: Result<Vec<String>, String> },
-    ConnectTest { attempt: u64, result: Result<Vec<String>, String> },
+    Models { provider: String, result: Result<Vec<crate::llm::Model>, String> },
+    ConnectTest { attempt: u64, result: Result<Vec<crate::llm::Model>, String> },
     SudoProbe { session: String, command: String, needs_password: bool },
     SudoChecked { session: String, command: String, password: String, ok: bool },
     /// A name written by the model; `suggest` = asked with `/title`, to be confirmed.

@@ -50,6 +50,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 - **Varios chats a la vez**, guardados en disco. `Ctrl+R` o `syn -r` continúa uno anterior, y puedes
   organizarlos en **grupos** con nombre y color (`F3`). El modelo les pone **nombre** según el tema.
 - **Cada chat recuerda su carpeta**, así el agente siempre trabaja en el proyecto correcto.
+- **Indicador de contexto** abajo a la derecha: cuánto del contexto del modelo ocupa el chat.
 - **`/compact`** resume los chats largos y **`/retry`** repite la última respuesta.
 - **Temas** con `/theme`: Tokyo Night, Catppuccin, Gruvbox, Nord y Claro.
 - **Claves de API** guardadas solo en tu equipo, que solo tu usuario puede leer.
@@ -212,6 +213,12 @@ Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/
 
 ## Chats largos y respuestas repetidas
 
+- Abajo a la derecha, **`contexto 12k/32k · 37%`** dice cuánto leyó y escribió el modelo en su última
+  respuesta, frente a lo que le cabe. Pasado el 80% se pone amarillo y sugiere `/compact`; pasado el
+  95%, rojo, porque el modelo empieza a olvidar el principio del chat.
+- Lo que le cabe sale del `num_ctx` en Ollama, o de la lista de modelos en Anthropic y OpenRouter. Si tu
+  proveedor no lo dice, solo se ven los tokens; añade `context = 128000` (o lo que sea) a ese proveedor
+  en `config.toml` para ver también el porcentaje.
 - **`/compact`** pide al modelo un resumen y, desde ahí, solo le envía ese resumen y lo que sigue. Lo
   anterior se queda en pantalla. Un resumen pierde detalles: si necesitas algo exacto, repítelo.
 - **`/retry`** borra la última respuesta y la pide de nuevo. Puedes cambiar antes de modelo con

@@ -5,7 +5,7 @@ use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 
 use super::{
-    ChatRequest, Client, Completion, Message, OnEvent, Role, StreamEvent, ToolCall, Usage, check,
+    ChatRequest, Client, Completion, Message, Model, OnEvent, Role, StreamEvent, ToolCall, Usage, check,
     prepare_history, sse,
 };
 
@@ -278,12 +278,12 @@ pub async fn stream(
     Ok(Completion { message, stop_reason, usage })
 }
 
-pub async fn list_models(c: &Client, http: &reqwest::Client) -> Result<Vec<String>> {
+pub async fn list_models(c: &Client, http: &reqwest::Client) -> Result<Vec<Model>> {
     let url = format!("{}/v1/models?limit=100", c.base_url());
     let resp = check(auth(c, http.get(url)).send().await?).await?;
     let v: Value = resp.json().await?;
     Ok(v["data"]
         .as_array()
-        .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), m["max_input_tokens"].as_u64()))).collect())
         .unwrap_or_default())
 }

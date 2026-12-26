@@ -183,6 +183,9 @@ pub struct Usage {
     pub output: u64,
 }
 
+/// A model's name and, when the server says it, how many tokens fit in its context.
+pub type Model = (String, Option<u64>);
+
 pub struct Completion {
     pub message: Message,
     pub stop_reason: Option<String>,
@@ -230,7 +233,7 @@ impl Client {
         }
     }
 
-    pub async fn list_models(&self) -> Result<Vec<String>> {
+    pub async fn list_models(&self) -> Result<Vec<Model>> {
         let mut models = match self.cfg.kind {
             ProviderKind::Openai => openai::list_models(self, &self.http).await?,
             ProviderKind::Anthropic => anthropic::list_models(self, &self.http).await?,

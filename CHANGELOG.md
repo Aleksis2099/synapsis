@@ -1,5 +1,14 @@
 # Cambios
 
+## 0.11.0 — 2026-12-25
+
+- Indicador de contexto abajo a la derecha: `contexto 12k/32k · 37%` dice cuánto ocupa el chat de lo
+  que le cabe al modelo, medido con lo que el propio modelo informa en cada respuesta. A partir del
+  80% se pone amarillo y sugiere `/compact`, y a partir del 95%, rojo. Sustituye a la suma de tokens
+  de todo el chat, que no servía para eso.
+- El tamaño del contexto sale del `num_ctx` en Ollama y de la lista de modelos en Anthropic y
+  OpenRouter. Para otros proveedores se puede poner `context = …` en su configuración.
+
 ## 0.10.0 — 2026-12-23
 
 - synapsis funciona en Windows sin WSL (en pruebas). Se instala desde PowerShell con

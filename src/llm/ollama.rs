@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::{
-    ChatRequest, Client, Completion, Message, OnEvent, Role, StreamEvent, ToolCall, Usage, check,
+    ChatRequest, Client, Completion, Message, Model, OnEvent, Role, StreamEvent, ToolCall, Usage, check,
     new_call_id, prepare_history, sse,
 };
 
@@ -148,12 +148,13 @@ pub async fn stream(
     Ok(Completion { message, stop_reason, usage })
 }
 
-pub async fn list_models(c: &Client, http: &reqwest::Client) -> Result<Vec<String>> {
+/// Without a context size: Ollama uses the `num_ctx` we send.
+pub async fn list_models(c: &Client, http: &reqwest::Client) -> Result<Vec<Model>> {
     let url = format!("{}/api/tags", c.base_url());
     let resp = check(http.get(url).send().await?).await?;
     let v: Value = resp.json().await?;
     Ok(v["models"]
         .as_array()
-        .map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), None))).collect())
         .unwrap_or_default())
 }

@@ -247,6 +247,8 @@ pub struct App {
     pub current: usize,
     pub clients: HashMap<String, Client>,
     pub models: HashMap<String, ModelList>,
+    /// Context size of each (provider, model), when its server says it.
+    pub contexts: HashMap<(String, String), u64>,
     pub input: Input,
     pub modal: Modal,
     pub hits: Vec<(Rect, Hit)>,
@@ -350,6 +352,7 @@ impl App {
             current: 0,
             clients,
             models: HashMap::new(),
+            contexts: HashMap::new(),
             input: Input::new(),
             modal: Modal::None,
             hits: Vec::new(),
@@ -443,6 +446,27 @@ impl App {
                 let _ = tx.send(AppEvent::Models { provider: name, result });
             });
         }
+    }
+
+    /// Keeps the context size of the models that have one; returns their names.
+    pub fn remember_contexts(&mut self, provider: &str, list: Vec<crate::llm::Model>) -> Vec<String> {
+        list.into_iter()
+            .map(|(name, context)| {
+                if let Some(n) = context.filter(|&n| n > 0) {
+                    self.contexts.insert((provider.to_string(), name.clone()), n);
+                }
+                name
+            })
+            .collect()
+    }
+
+    /// How many tokens fit in the model's context: `context` in its provider's
+    /// config, the `num_ctx` sent to Ollama, or what the server said.
+    pub fn context_window(&self, provider: &str, model: &str) -> Option<u64> {
+        let p = self.cfg.provider(provider)?;
+        p.context
+            .or(p.num_ctx.filter(|_| p.kind == crate::config::ProviderKind::Ollama).map(u64::from))
+            .or_else(|| self.contexts.get(&(provider.to_string(), model.to_string())).copied())
     }
 
     pub fn models_for(&self, provider: &str) -> Vec<String> {
@@ -1694,6 +1718,7 @@ impl App {
             AppEvent::Models { provider, result } => {
                 match result {
                     Ok(list) => {
+                        let list = self.remember_contexts(&provider, list);
                         for s in self.sessions.iter_mut() {
                             if s.messages.is_empty() && s.model.is_empty() && s.provider == provider {
                                 if let Some(m) = list.first() {
@@ -1769,6 +1794,9 @@ impl App {
                 *stream = Streaming::default();
                 s.usage.input += usage.input;
                 s.usage.output += usage.output;
+                if usage.input > 0 {
+                    s.context = usage.input + usage.output;
+                }
                 s.push(message);
                 s.save();
             }
@@ -1776,6 +1804,8 @@ impl App {
             RunEvent::Summary(m, usage) => {
                 s.usage.input += usage.input;
                 s.usage.output += usage.output;
+                // From now on the model reads the summary instead of the chat.
+                s.context = usage.output;
                 s.push(m);
                 s.save();
             }
@@ -2996,7 +3026,10 @@ mod tests {
                 let (status, out) = match reply.strip_prefix('!') {
                     Some(e) => ("500 Error", e.to_string()),
                     None => {
-                        let v = serde_json::json!({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]});
+                        let v = serde_json::json!({
+                            "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 26300, "completion_tokens": 214},
+                        });
                         ("200 OK", format!("data: {v}\n\ndata: [DONE]\n\n"))
                     }
                 };
@@ -3025,6 +3058,48 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn context_indicator() {
+        let (url, _) = fake_model(&["Hola.", "Resumen del chat."]).await;
+        let mut app = app_with_chats(&[]);
+        app.cfg.auto_title = false;
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+
+        // Ollama's window is the num_ctx it is sent; nothing used before an answer.
+        assert_eq!(app.context_window("ollama", "m"), Some(32768));
+        assert!(draw(&mut term, &mut app).contains("contexto –/32k"));
+        // What the model read and wrote at the last answer.
+        app.input.set_text("hola");
+        app.send();
+        wait_answer(&mut app).await;
+        assert_eq!(app.cur().context, 26514);
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("contexto 26k/32k · 80% · /compact"), "{screen}");
+        // After a summary the model reads only the summary.
+        app.slash_command("/compact");
+        wait_answer(&mut app).await;
+        assert_eq!(app.cur().context, 214);
+        assert!(draw(&mut term, &mut app).contains("contexto 214/32k · 0%"));
+
+        // The size a server gives, or `context` in the provider's config.
+        app.remember_contexts("lmstudio", vec![("grande".into(), Some(200_000)), ("otro".into(), None)]);
+        assert_eq!(app.context_window("lmstudio", "grande"), Some(200_000));
+        assert_eq!(app.context_window("lmstudio", "otro"), None);
+        let lm = app.cfg.providers.iter_mut().find(|p| p.name == "lmstudio").unwrap();
+        lm.context = Some(8192);
+        assert_eq!(app.context_window("lmstudio", "grande"), Some(8192));
+
+        use crate::ui::context_label;
+        assert_eq!(context_label(0, None).0, "");
+        assert_eq!(context_label(1234, None).0, "contexto 1.2k");
+        assert_eq!(context_label(31_500, Some(32_768)), ("contexto 31k/32k · 96% · /compact".into(), crate::theme::RED));
+        assert_eq!(context_label(150_000, Some(1_000_000)).0, "contexto 150k/1M · 15%");
     }
 
     #[tokio::test]

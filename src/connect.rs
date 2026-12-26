@@ -244,6 +244,7 @@ impl App {
             thinking: None,
             effort: None,
             num_ctx: (p.kind == ProviderKind::Ollama).then_some(32768),
+            context: None,
             headers: Default::default(),
             saved_key: None,
         });
@@ -367,7 +368,7 @@ impl App {
         });
     }
 
-    pub fn connect_test_result(&mut self, attempt: u64, result: Result<Vec<String>, String>) {
+    pub fn connect_test_result(&mut self, attempt: u64, result: Result<Vec<crate::llm::Model>, String>) {
         let Modal::Connect(c) = &mut self.modal else { return };
         if c.attempt != attempt || c.step != Step::Testing {
             return;
@@ -379,10 +380,11 @@ impl App {
     }
 
     /// Save the provider (config.toml + auth.json) and make it usable right away.
-    fn connect_save(&mut self, models: Vec<String>) {
+    fn connect_save(&mut self, models: Vec<crate::llm::Model>) {
         let Modal::Connect(c) = &self.modal else { return };
         let cand = self.connect_candidate(c);
         let key = c.key.trim().to_string();
+        let models = self.remember_contexts(&cand.name, models);
         let n = models.len();
 
         let mut problems = Vec::new();

@@ -44,6 +44,10 @@ pub struct Session {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub usage: Usage,
+    /// Tokens the model had in its context at the last answer: what it read and
+    /// what it wrote. 0 until there is an answer, or if the server doesn't say.
+    #[serde(default)]
+    pub context: u64,
     #[serde(skip)]
     pub rt: Runtime,
 }
@@ -116,6 +120,7 @@ impl Session {
             mode,
             messages: Vec::new(),
             usage: Usage::default(),
+            context: 0,
             rt: Runtime::default(),
         }
     }

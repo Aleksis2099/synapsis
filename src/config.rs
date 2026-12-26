@@ -64,6 +64,10 @@ pub struct ProviderConfig {
     /// ollama: context window in tokens
     #[serde(default)]
     pub num_ctx: Option<u32>,
+    /// How many tokens fit in the context of this provider's models, for the
+    /// indicator, when the server doesn't say it.
+    #[serde(default)]
+    pub context: Option<u64>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
     /// Key saved with /connect (auth.json), filled in at load time.
@@ -188,6 +192,8 @@ start_command = "systemctl --user start searxng"
 # api_key_env = variable de entorno con la clave (recomendado);
 # api_key     = clave escrita aquí (evítalo si compartes el archivo).
 # models      = lista fija de modelos; además se piden a la API si fetch_models = true.
+# context     = cuántos tokens caben en el contexto de sus modelos, para el indicador
+#               de abajo, si la API no lo dice (Anthropic y OpenRouter sí lo dicen).
 
 [[providers]]
 name = "ollama"

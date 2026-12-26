@@ -1177,25 +1177,25 @@ fn short_path(p: &std::path::Path) -> String {
     }
 }
 
+/// 1.2k, 32k, 1M: rounded down, so 32768 is the usual "32k".
 fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1e6)
-    } else if n >= 1000 {
-        format!("{:.1}k", n as f64 / 1e3)
-    } else {
-        n.to_string()
+    let short = |n: u64, unit: u64, s: &str| {
+        let tenths = n * 10 / unit;
+        if tenths >= 100 || tenths % 10 == 0 { format!("{}{s}", tenths / 10) } else { format!("{}.{}{s}", tenths / 10, tenths % 10) }
+    };
+    match n {
+        1_000_000.. => short(n, 1_000_000, "M"),
+        1000.. => short(n, 1000, "k"),
+        _ => n.to_string(),
     }
 }
 
 fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Block::new().style(Style::default().bg(PANEL)), area);
     let s = app.cur();
-    let right = format!(
-        " ↑{} ↓{} tokens │ {} ",
-        fmt_tokens(s.usage.input),
-        fmt_tokens(s.usage.output),
-        short_path(&app.cwd)
-    );
+    let (context, context_color) = context_label(s.context, app.context_window(&s.provider, &s.model));
+    let path = format!("{} ", short_path(&app.cwd));
+    let right = if context.is_empty() { format!(" {path}") } else { format!(" {context} │ {path}") };
     let rw = (str_w(&right) as u16).min(area.width / 2);
     let left_w = area.width.saturating_sub(rw) as usize;
     let left = match app.status_text() {
@@ -1214,7 +1214,35 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     };
     f.render_widget(Paragraph::new(left), area);
     let r = Rect { x: area.x + area.width - rw, y: area.y, width: rw, height: 1 };
-    f.render_widget(Paragraph::new(Span::styled(trunc(&right, rw as usize), fg(DIM))), r);
+    let line = if context.is_empty() {
+        Line::from(Span::styled(right, fg(DIM)))
+    } else {
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(context, fg(context_color)),
+            Span::styled(format!(" │ {path}"), fg(DIM)),
+        ])
+    };
+    f.render_widget(Paragraph::new(line), r);
+}
+
+/// "contexto 12k/32k · 37%": what the model read and wrote at the last answer,
+/// out of what fits. Yellow from 80% on, red from 95%, with a hint to summarize.
+pub fn context_label(used: u64, window: Option<u64>) -> (String, ratatui::style::Color) {
+    match (used, window) {
+        (0, None) => (String::new(), DIM),
+        (0, Some(w)) => (format!("contexto –/{}", fmt_tokens(w)), DIM),
+        (u, None) => (format!("contexto {}", fmt_tokens(u)), DIM),
+        (u, Some(w)) => {
+            let pct = u * 100 / w.max(1);
+            let label = format!("contexto {}/{} · {pct}%", fmt_tokens(u), fmt_tokens(w));
+            match pct {
+                95.. => (format!("{label} · /compact"), RED),
+                80.. => (format!("{label} · /compact"), YELLOW),
+                _ => (label, DIM),
+            }
+        }
+    }
 }
 
 // ── modals ───────────────────────────────────────────────────────────────────

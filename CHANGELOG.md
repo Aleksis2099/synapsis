@@ -1,5 +1,11 @@
 # Cambios
 
+## 0.12.0 — 2026-12-26
+
+- Las tablas que escribe el modelo se dibujan con bordes y columnas alineadas, con negritas y código
+  dentro de las celdas. Si no caben, el texto salta de línea dentro de su celda. Antes se veían tal
+  cual, con `|` y `**`.
+
 ## 0.11.0 — 2026-12-25
 
 - Indicador de contexto abajo a la derecha: `contexto 12k/32k · 37%` dice cuánto ocupa el chat de lo

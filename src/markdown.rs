@@ -268,9 +268,20 @@ pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, o
         x
     };
 
-    for raw in text.split('\n') {
+    let mut lines = text.split('\n').peekable();
+    while let Some(raw) = lines.next() {
         let line = raw.replace('\t', "    ");
         let trimmed = line.trim_start();
+        // A table: every line that follows starting with `|`.
+        if !in_code && trimmed.starts_with('|') {
+            let mut rows = vec![trimmed.trim_end().to_string()];
+            while let Some(next) = lines.peek().map(|l| l.trim()).filter(|l| l.starts_with('|')) {
+                rows.push(next.to_string());
+                lines.next();
+            }
+            table(&rows, width, gutter, base, out);
+            continue;
+        }
         if trimmed.starts_with("```") {
             if !in_code {
                 in_code = true;
@@ -349,13 +360,6 @@ pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, o
             out.extend(wrap(inline(rest, base), width, &first, &cont, true));
             continue;
         }
-        if trimmed.starts_with('|') {
-            // Tables: keep them verbatim, they rely on monospace alignment.
-            let mut first = gutter.to_vec();
-            first.push(Span::raw(" ".repeat(indent.min(12))));
-            out.extend(wrap(vec![Span::styled(trimmed.to_string(), base)], width, &first, gutter, false));
-            continue;
-        }
         let mut first = gutter.to_vec();
         if indent > 0 {
             first.push(Span::raw(" ".repeat(indent.min(12))));
@@ -367,10 +371,198 @@ pub fn render(text: &str, width: usize, gutter: &[Span<'static>], base: Style, o
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The cells of a `| a | b |` row. A `|` inside `code` or written `\|` is text.
+fn table_cells(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(row);
+    let (mut cells, mut cur, mut code) = (Vec::new(), String::new(), false);
+    let mut chars = row.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => cur.push(chars.next().unwrap()),
+            '`' => {
+                code = !code;
+                cur.push(c);
+            }
+            '|' if !code => cells.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+/// `|---|:---:|--:|`: the alignment of each column, or None if it isn't that row.
+fn table_aligns(row: &str) -> Option<Vec<Align>> {
+    table_cells(row)
+        .iter()
+        .map(|c| {
+            let dashes = c.trim_matches(':');
+            (!dashes.is_empty() && dashes.chars().all(|ch| ch == '-')).then_some(match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect()
+}
+
+/// Column widths that fit in `room`: columns narrower than an equal share keep
+/// their width, and the rest share what is left.
+fn fit_columns(natural: &[usize], room: usize) -> Vec<usize> {
+    if natural.iter().sum::<usize>() <= room {
+        return natural.to_vec();
+    }
+    let mut widths = vec![0; natural.len()];
+    let mut open: Vec<usize> = (0..natural.len()).collect();
+    let mut left = room;
+    loop {
+        let share = left / open.len().max(1);
+        let (fits, rest): (Vec<usize>, Vec<usize>) = open.iter().partition(|&&i| natural[i] <= share);
+        if fits.is_empty() {
+            for (k, &i) in rest.iter().enumerate() {
+                widths[i] = share + usize::from(k < left % rest.len().max(1));
+            }
+            return widths;
+        }
+        for &i in &fits {
+            widths[i] = natural[i];
+            left -= natural[i];
+        }
+        open = rest;
+        if open.is_empty() {
+            return widths;
+        }
+    }
+}
+
+/// A markdown table drawn with borders: aligned columns, and cells that don't
+/// fit wrap inside their column. Without the `|---|` row it stays as written.
+fn table(rows: &[String], width: usize, gutter: &[Span<'static>], base: Style, out: &mut Rendered) {
+    let gw = spans_w(gutter);
+    let aligns = rows.get(1).and_then(|r| table_aligns(r));
+    let ncols = aligns.as_ref().map_or(0, Vec::len);
+    // Each column takes 3 more columns: its border and a space on each side.
+    let room = width.saturating_sub(gw + 1 + 3 * ncols);
+    let Some(aligns) = aligns.filter(|_| room >= 4 * ncols) else {
+        for r in rows {
+            out.extend(wrap(vec![Span::styled(r.clone(), base)], width, gutter, gutter, false));
+        }
+        return;
+    };
+    let head = base.add_modifier(Modifier::BOLD);
+    let cells: Vec<Vec<Vec<Span<'static>>>> = std::iter::once(&rows[0])
+        .chain(&rows[2..])
+        .enumerate()
+        .map(|(r, row)| {
+            let mut c = table_cells(row);
+            c.resize(ncols, String::new());
+            c.iter().map(|t| inline(t, if r == 0 { head } else { base })).collect()
+        })
+        .collect();
+    let natural: Vec<usize> = (0..ncols).map(|i| cells.iter().map(|r| spans_w(&r[i])).max().unwrap_or(0).max(1)).collect();
+    let widths = fit_columns(&natural, room);
+    let wrapped: Vec<Vec<Vec<Line<'static>>>> = cells
+        .into_iter()
+        .map(|row| row.into_iter().zip(&widths).map(|(c, &w)| wrap(c, w, &[], &[], true)).collect())
+        .collect();
+    // Rows of several lines read better with a line between them.
+    let ruled = wrapped.iter().skip(1).any(|row| row.iter().any(|c| c.len() > 1));
+    let border = |l: &str, mid: &str, r: &str| {
+        let mut line = gutter.to_vec();
+        let parts: Vec<String> = widths.iter().map(|&w| "─".repeat(w + 2)).collect();
+        line.push(Span::styled(format!("{l}{}{r}", parts.join(mid)), fg(FAINT)));
+        Line::from(line)
+    };
+    out.push(border("┌", "┬", "┐"));
+    for (r, row) in wrapped.iter().enumerate() {
+        if r == 1 || (r > 1 && ruled) {
+            out.push(border("├", "┼", "┤"));
+        }
+        for k in 0..row.iter().map(Vec::len).max().unwrap_or(1) {
+            let mut line = gutter.to_vec();
+            for (i, cell) in row.iter().enumerate() {
+                line.push(Span::styled(if i == 0 { "│ " } else { " │ " }, fg(FAINT)));
+                let mut spans: Vec<Span<'static>> = cell.get(k).map(|l| l.spans.clone()).unwrap_or_default();
+                // Without the space a wrapped line can end with, so alignment is exact.
+                if let Some(last) = spans.last_mut() {
+                    last.content = last.content.trim_end().to_string().into();
+                }
+                let used = spans_w(&spans);
+                let gap = widths[i].saturating_sub(used);
+                let (before, after) = match aligns[i] {
+                    Align::Left => (0, gap),
+                    Align::Right => (gap, 0),
+                    Align::Center => (gap / 2, gap - gap / 2),
+                };
+                line.push(Span::raw(" ".repeat(before)));
+                line.extend(spans);
+                line.push(Span::raw(" ".repeat(after)));
+            }
+            line.push(Span::styled(" │", fg(FAINT)));
+            out.push(Line::from(line));
+        }
+    }
+    out.push(border("└", "┴", "┘"));
+}
+
 /// Plain text (no markdown), wrapped with a gutter.
 pub fn plain(text: &str, width: usize, gutter: &[Span<'static>], style: Style, out: &mut Rendered) {
     for raw in text.split('\n') {
         let line = raw.replace('\t', "    ");
         out.extend(wrap(vec![Span::styled(line, style)], width, gutter, gutter, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(out: &Rendered) -> Vec<String> {
+        out.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn tables() {
+        let md = "Antes\n\n| # | Modelo | Fortalezas | Precio |\n|---|---|:--|--:|\n\
+                  | 1 | **GPT-6.3 Astra** | Líder general (CTO Index 98.5), texto Arena top | $8 / $40 |\n\
+                  | 10 | **GLM-5.3-Flash** | 💰 **Mejor relación** precio/potencia | $0.02 |\nDespués";
+        for width in [120, 60] {
+            let mut out = Rendered::default();
+            render(md, width, &[Span::raw("  ")], Style::default(), &mut out);
+            let lines = text(&out);
+            println!("{}", lines.join("\n"));
+            assert_eq!(lines[0], "  Antes");
+            assert!(lines.iter().any(|l| l.starts_with("  ┌─") && l.ends_with('┐')));
+            assert!(lines.iter().any(|l| l.contains("│ GPT-6.3 Astra")), "bold without the asterisks");
+            assert!(!lines.iter().any(|l| l.contains("**") || l.contains("|---")));
+            assert_eq!(lines.last().unwrap(), "  Después");
+            // Every row of the table is as wide as its borders, and fits.
+            let table: Vec<&String> = lines.iter().filter(|l| l.contains('│') || l.contains('┌') || l.contains('└')).collect();
+            let w = str_w(table[0]);
+            assert!(w <= width && table.iter().all(|l| str_w(l) == w), "{width}: {table:#?}");
+        }
+        // Right-aligned prices; one line per row when it all fits.
+        let mut out = Rendered::default();
+        render(md, 140, &[], Style::default(), &mut out);
+        let lines = text(&out);
+        let row = lines.iter().find(|l| l.contains("GLM")).unwrap();
+        assert!(row.ends_with("  $0.02 │"), "{row}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with('├')).count(), 1, "only under the header");
+
+        // Without the |---| row it is not a table; a | inside `code` is text.
+        let mut out = Rendered::default();
+        render("| solo una línea |", 80, &[], Style::default(), &mut out);
+        assert_eq!(text(&out), ["| solo una línea |"]);
+        assert_eq!(table_cells("| `a|b` | c \\| d |"), ["`a|b`", "c | d"]);
+        assert_eq!(fit_columns(&[3, 50, 40], 40), [3, 19, 18]);
     }
 }

@@ -40,6 +40,7 @@ como agente que lee, edita y ejecuta en tu proyecto, con el nivel de permiso que
 
 - **Dos modos**: *Chat* para conversar y *Agente* para trabajar en una carpeta con herramientas
   (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file` y `bash`, o `powershell` en Windows).
+  Cuando duda, **te pregunta con opciones** (`ask_user`) en lugar de adivinar.
 - **Cuatro permisos para el agente**, con `Tab`: *Preguntar*, *Aceptar ediciones*, *Plan* (solo lectura) y *Auto*.
 - **Local o en la nube**: Ollama (API nativa), cualquier servidor compatible con OpenAI y Anthropic.
   `/connect` añade proveedores de forma interactiva.
@@ -370,6 +371,17 @@ elige cuánto puede hacer el agente en ese chat:
 - El cambio se aplica al momento, aunque el agente esté trabajando. En ese caso `Tab` se salta
   *Auto*, para no activarlo de paso; usa `Ctrl+O` si lo quieres.
 - El modo no se guarda: al reabrir synapsis todos los chats empiezan en *Preguntar*.
+
+### Preguntas del agente
+
+Cuando hay una decisión que solo tú puedes tomar (qué enfoque, hasta dónde, una preferencia), el
+agente te pregunta con `ask_user` y aparece un cuadro con 2 a 4 opciones:
+
+- Pulsa el **número** de una opción, o muévete con `↑↓` y pulsa Enter. También vale un clic.
+- **Escribe** para dar tu propia respuesta y pulsa Enter.
+- **Esc** cierra la pregunta sin responder; el agente decide o te lo pregunta en su respuesta.
+
+Funciona en todos los modos, también en *Plan* y *Auto*, porque preguntar no cambia nada.
 
 Si la carpeta tiene un `AGENTS.md` o `CLAUDE.md`, se añade a las instrucciones.
 

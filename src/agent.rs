@@ -91,11 +91,14 @@ those tools will be refused. Explore with the read tools, then answer with a con
 change, what changes, how to verify) and stop. The user will turn plan mode off when they want it done.]";
 pub const PLAN_OFF: &str = "[Plan mode is off: you can edit files and run commands again.]";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The user's reply to a dialog: a tool to approve, or a question from `ask_user`
+/// (`Answer`; `Deny` there means it was closed without answering).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Approval {
     Allow,
     AllowAlways,
     Deny,
+    Answer(String),
 }
 
 pub enum RunEvent {
@@ -155,13 +158,15 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 "You are an AI coding agent running inside synapsis, a terminal client, on the user's machine.\n\
                  Working directory: {}\nPlatform: {} ({})\nToday's date: {}\n\n\
                  You can inspect and change the user's files and run commands with these tools: \
-                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}.\n\n\
+                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}, ask_user.\n\n\
                  Guidelines:\n\
                  - Explore before changing anything: read the relevant files first.\n\
                  - Prefer edit_file for targeted changes; use write_file for new files or full rewrites.\n\
                  - Paths are relative to the working directory unless absolute.\n\
                  - Use {shell} to build, test, run git and similar.{windows} Commands have no stdin: avoid \
                  interactive programs and servers that never exit.\n\
+                 - When a decision only the user can make is unclear (approach, scope, a preference), ask with \
+                 ask_user and 2 to 4 short options instead of guessing. Don't ask what you can find out yourself.\n\
                  - Writing files and running commands may need the user's approval; if a call is denied, \
                  adapt or ask the user what they want.\n\
                  - Verify your work (build, tests) when it is reasonable to do so.\n\
@@ -361,6 +366,20 @@ async fn run_tool(
     if !specs.iter().any(|t| t.name == call.name) {
         return Err(format!("Unknown tool `{}`", call.name));
     }
+    // A question changes nothing, so it is asked in every mode, Plan and Auto too.
+    if call.name == tools::ASK_USER {
+        if tools::question(&args).0.is_empty() {
+            return Err("Missing `question`".into());
+        }
+        let (reply, wait) = oneshot::channel();
+        ctx.send(RunEvent::NeedApproval { call: call.clone(), args: args.clone(), reply });
+        return Ok(match wait.await {
+            Ok(Approval::Answer(a)) => format!("The user answered: {a}"),
+            _ => "The user closed the question without answering. Decide yourself if you reasonably can, \
+                  or ask again in your reply."
+                .into(),
+        });
+    }
     let verdict = ctx.perms.lock().unwrap().check(&call.name, &args, &ctx.cwd);
     if matches!(verdict, Verdict::Refuse) {
         return Err("Plan mode is on (read-only): this call was not run. Finish exploring with the read \
@@ -375,7 +394,7 @@ async fn run_tool(
             Ok(Approval::AllowAlways) => {
                 ctx.perms.lock().unwrap().tools.insert(call.name.clone());
             }
-            Ok(Approval::Deny) | Err(_) => {
+            Ok(Approval::Deny | Approval::Answer(_)) | Err(_) => {
                 return Err("The user denied this tool call. Do not retry it as-is; ask the user or try another approach.".into());
             }
         }
@@ -406,6 +425,51 @@ mod tests {
             assert_eq!(clean_title(got), want, "{got:?}");
         }
         assert_eq!(clean_title(&"a".repeat(300)).chars().count(), crate::session::MAX_TITLE);
+    }
+
+    #[tokio::test]
+    async fn ask_user_tool() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let ctx = RunCtx {
+            session: "t".into(),
+            run: 1,
+            client: Client::new(cfg.providers[0].clone()),
+            model: "m".into(),
+            mode: Mode::Agent,
+            system: None,
+            messages: vec![],
+            cwd: std::env::temp_dir(),
+            max_steps: 1,
+            perms: Default::default(),
+            web: None,
+            tx,
+        };
+        // Asked even in Plan mode; the answer is the tool's result.
+        ctx.perms.lock().unwrap().mode = AgentMode::Plan;
+        let specs = tools::specs();
+        assert!(specs.iter().any(|t| t.name == tools::ASK_USER));
+        for (reply, want) in [
+            (Approval::Answer("SQLite".into()), "The user answered: SQLite"),
+            (Approval::Deny, "closed the question without answering"),
+        ] {
+            let args = json!({"question": "¿Qué base de datos?", "options": ["SQLite", "PostgreSQL"]});
+            let c = ToolCall { id: "1".into(), name: tools::ASK_USER.into(), arguments: args.to_string() };
+            let run = run_tool(&ctx, &specs, &c, false);
+            tokio::pin!(run);
+            let got = loop {
+                tokio::select! {
+                    r = &mut run => break r,
+                    Some(AppEvent::Run { ev: RunEvent::NeedApproval { reply: r, .. }, .. }) = rx.recv() => {
+                        let _ = r.send(reply.clone());
+                    }
+                }
+            };
+            assert!(got.as_ref().is_ok_and(|t| t.contains(want)), "{got:?}");
+        }
+        let c = ToolCall { id: "1".into(), name: tools::ASK_USER.into(), arguments: "{}".into() };
+        assert!(run_tool(&ctx, &specs, &c, false).await.is_err(), "a question is needed");
+        assert!(system_prompt(Mode::Agent, &cfg, std::path::Path::new(".")).unwrap().contains("ask_user"));
     }
 
     #[tokio::test]

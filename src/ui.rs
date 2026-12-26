@@ -794,7 +794,12 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
     if let Some(p) = &s.rt.approval {
         tool_call_line(&mut r, &g, &p.call.name, &p.call.arguments, width);
         let mut l = g.clone();
-        l.push(Span::styled(t("  ⏸ esperando tu aprobación…", "  ⏸ waiting for your approval…"), bold(ORANGE)));
+        let waiting = if p.is_question() {
+            t("  ⏸ esperando tu respuesta…", "  ⏸ waiting for your answer…")
+        } else {
+            t("  ⏸ esperando tu aprobación…", "  ⏸ waiting for your approval…")
+        };
+        l.push(Span::styled(waiting, bold(ORANGE)));
         r.push(Line::from(l));
     }
     if st.text.is_empty()
@@ -1441,8 +1446,81 @@ fn buttons(f: &mut Frame, app: &mut App, y: u16, area: Rect, items: &[(&str, rat
     }
 }
 
+/// A question from the agent (`ask_user`): its options, and a line for your own answer.
+fn draw_question(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(p) = &app.cur().rt.approval else { return };
+    let (question, options) = tools::question(&p.args);
+    let (sel, typed) = (p.sel, p.typed.clone());
+    let width = (area.width * 7 / 10).clamp(50, 100);
+    let w = width.saturating_sub(4) as usize;
+    let g = vec![Span::raw(" ")];
+    let asked = markdown::wrap(vec![Span::styled(question, bold(FG))], w, &g, &g, true);
+    let rect = centered(area, width, asked.len() as u16 + options.len() as u16 + 6);
+    app.hits.push((area, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let hint = t(
+        " número: elegir · escribe tu respuesta · Enter enviar · Esc cerrar ",
+        " number: choose · type your answer · Enter send · Esc close ",
+    );
+    let block = modal_block(t("? El agente pregunta", "? The agent asks"), CYAN)
+        .title_bottom(Line::from(Span::styled(hint, fg(DIM))).right_aligned());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let row = |y: u16| Rect { x: inner.x, y, width: inner.width, height: 1 };
+    let last = inner.bottom().saturating_sub(2);
+    let mut y = inner.y;
+    for l in asked {
+        if y >= last {
+            break;
+        }
+        f.render_widget(Paragraph::new(l), row(y));
+        y += 1;
+    }
+    y += 1;
+    let style = |app: &App, r: Rect, chosen: bool| {
+        if chosen {
+            Style::default().bg(SEL).add_modifier(Modifier::BOLD)
+        } else if hovered(app, r) {
+            Style::default().bg(HOVER)
+        } else {
+            Style::default()
+        }
+    };
+    let mut hits = Vec::new();
+    for (i, o) in options.iter().enumerate() {
+        if y >= last {
+            break;
+        }
+        let r = row(y);
+        let line = Line::from(vec![Span::styled(format!("  {}  ", i + 1), bold(CYAN)), Span::styled(trunc(o, w.saturating_sub(4)), fg(FG))]);
+        f.render_widget(Paragraph::new(line).style(style(app, r, i == sel)), r);
+        hits.push((r, Hit::AnswerOption(i)));
+        y += 1;
+    }
+    // Your own answer; the end of it when it is long.
+    let r = row(y.min(last));
+    let room = w.saturating_sub(4);
+    let visible: String = typed.chars().skip(typed.chars().count().saturating_sub(room)).collect();
+    let own = options.len();
+    let text = if typed.is_empty() {
+        Span::styled(t("Otra respuesta: escribe aquí…", "Another answer: type here…"), italic(FAINT))
+    } else {
+        Span::styled(visible.clone(), bold(FG))
+    };
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("  ✎  ", bold(CYAN)), text])).style(style(app, r, sel == own)), r);
+    hits.push((r, Hit::AnswerOwn));
+    if sel == own {
+        f.set_cursor_position(Position { x: r.x + 5 + str_w(&visible) as u16, y: r.y });
+    }
+    app.hits.extend(hits);
+    buttons(f, app, inner.bottom() - 1, inner, &[(t("[ No responder · Esc ]", "[ Don't answer · Esc ]"), DIM, Hit::Approve(Approval::Deny))]);
+}
+
 fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(p) = &app.cur().rt.approval else { return };
+    if p.is_question() {
+        return draw_question(f, app, area);
+    }
     let preview = tools::preview(&p.call.name, &p.args);
     let name = p.call.name.clone();
     let what = match name.as_str() {

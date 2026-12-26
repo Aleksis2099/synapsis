@@ -81,12 +81,35 @@ pub fn specs() -> Vec<ToolSpec> {
                 "timeout_secs": {"type": "integer", "description": "Default 120, max 600."}
             }, "required": ["command"]}),
         ),
+        t(
+            ASK_USER,
+            "Ask the user one question when you need a decision only they can make before going on (which approach, \
+             the scope, a preference). Give 2 to 4 short options; the user picks one or writes their own answer, which \
+             comes back as the result. Don't use it for what you can find out yourself, or to ask permission for tools.",
+            json!({"type": "object", "properties": {
+                "question": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "2 to 4 short choices."}
+            }, "required": ["question", "options"]}),
+        ),
     ]
 }
 
 /// The tool that runs commands. On Windows it has another name, so the model
 /// writes PowerShell and not bash.
 pub const SHELL_TOOL: &str = if cfg!(windows) { "powershell" } else { "bash" };
+
+/// The tool that asks the user a question with options.
+pub const ASK_USER: &str = "ask_user";
+
+/// The question and its options (empty ones left out, at most 4).
+pub fn question(args: &Value) -> (String, Vec<String>) {
+    let options = args
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|o| !o.is_empty()).map(String::from).take(4).collect())
+        .unwrap_or_default();
+    (s(args, "question").trim().to_string(), options)
+}
 
 pub fn needs_approval(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | SHELL_TOOL)
@@ -140,6 +163,7 @@ pub fn summarize(name: &str, args: &Value) -> String {
     };
     match name {
         SHELL_TOOL => one_line(s(args, "command")),
+        ASK_USER => one_line(s(args, "question")),
         "grep" => {
             let mut out = format!("/{}/", s(args, "pattern"));
             if !s(args, "path").is_empty() {

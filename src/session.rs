@@ -59,6 +59,20 @@ pub struct PendingApproval {
     /// When the dialog appeared: keys typed right before/after are ignored so a
     /// keystroke meant for the input box can't approve a command by accident.
     pub shown_at: std::time::Instant,
+    /// For a question (`ask_user`): the chosen row (the last one is your own
+    /// answer) and what you typed there.
+    pub sel: usize,
+    pub typed: String,
+}
+
+impl PendingApproval {
+    pub fn new(call: ToolCall, args: Value, reply: oneshot::Sender<Approval>) -> Self {
+        Self { call, args, reply, shown_at: std::time::Instant::now(), sel: 0, typed: String::new() }
+    }
+
+    pub fn is_question(&self) -> bool {
+        self.call.name == crate::tools::ASK_USER
+    }
 }
 
 #[derive(Default)]

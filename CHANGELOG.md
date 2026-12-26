@@ -1,5 +1,12 @@
 # Cambios
 
+## 0.14.0 — 2026-12-26
+
+- El agente puede preguntarte con opciones: cuando hay una decisión que solo tú puedes tomar, aparece
+  un cuadro con 2 a 4 respuestas. Eliges con el número, con ↑↓ y Enter o con un clic, escribes la tuya
+  propia, o cierras con Esc. Funciona en todos los modos, también en Plan y Auto.
+- `AGENTS.md` explica el proyecto a cualquier agente que trabaje en él, el de synapsis incluido.
+
 ## 0.13.0 — 2026-12-26
 
 - synapsis está en español o en inglés. Al instalarlo por primera vez, el instalador pregunta el

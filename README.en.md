@@ -40,6 +40,7 @@ an agent that reads, edits and runs things in your project, with the level of ac
 
 - **Two modes**: *Chat* to talk and *Agent* to work in a folder with tools
   (`list_dir`, `glob`, `grep`, `read_file`, `edit_file`, `write_file` and `bash`, or `powershell` on Windows).
+  When unsure, it **asks you with options** (`ask_user`) instead of guessing.
 - **Four access levels for the agent**, with `Tab`: *Ask*, *Accept edits*, *Plan* (read-only) and *Auto*.
 - **Local or cloud**: Ollama (its own API), any OpenAI-compatible server, and Anthropic.
   `/connect` adds providers step by step.
@@ -368,6 +369,17 @@ agent can do in that chat:
 - The change applies right away, even while the agent works. Then `Tab` skips *Auto*, so it isn't
   turned on by accident; use `Ctrl+O` if you want it.
 - The mode is not saved: when synapsis opens again, every chat starts in *Ask*.
+
+### The agent's questions
+
+When there is a decision only you can make (which approach, how far, a preference), the agent asks
+you with `ask_user` and a box with 2 to 4 options appears:
+
+- Press an option's **number**, or move with `↑↓` and press Enter. A click works too.
+- **Type** to give your own answer and press Enter.
+- **Esc** closes the question without answering; the agent decides, or asks you in its reply.
+
+It works in every mode, *Plan* and *Auto* too, because asking changes nothing.
 
 If the folder has an `AGENTS.md` or `CLAUDE.md`, it is added to the instructions.
 

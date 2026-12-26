@@ -32,7 +32,8 @@ src/
   ui.rs        drawing and click areas (Hit)
   markdown.rs  markdown → styled, wrapped lines (code blocks, tables)
   agent.rs     agent loop, permissions, system prompt, /compact, chat titles
-  tools.rs     agent tools (list_dir, glob, grep, read_file, edit_file, write_file, bash/powershell)
+  tools.rs     agent tools (list_dir, glob, grep, read_file, edit_file, write_file, bash/powershell,
+               ask_user: a question with options, shown as a dialog like approvals)
   shell.rs     !command, the shell (bash; PowerShell on Windows), sudo
   connect.rs   /connect wizard and provider presets
   config.rs    config.toml, auth.json (API keys), state.json (UI state, theme, language)

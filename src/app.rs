@@ -49,6 +49,9 @@ pub enum Hit {
     OpenPicker,
     PickEntry(usize),
     Approve(Approval),
+    /// A question's option, or your own answer (sends it if you wrote one).
+    AnswerOption(usize),
+    AnswerOwn,
     Input,
     Send,
     Stop,
@@ -1746,6 +1749,40 @@ impl App {
         }
     }
 
+    /// A question from the agent: a number picks that option, ↑↓ and Enter too;
+    /// typing writes your own answer; Esc closes it without answering.
+    fn question_key(&mut self, k: KeyEvent, ctrl: bool) {
+        let Some(p) = self.cur_mut().rt.approval.as_mut() else { return };
+        let options = crate::tools::question(&p.args).1;
+        let own = options.len();
+        match k.code {
+            KeyCode::Char('c') if ctrl => self.stop(self.current),
+            KeyCode::Esc => self.answer_approval(Approval::Deny),
+            KeyCode::Up => p.sel = p.sel.checked_sub(1).unwrap_or(own),
+            KeyCode::Down => p.sel = (p.sel + 1) % (own + 1),
+            KeyCode::Char(c) if p.typed.is_empty() && c.to_digit(10).is_some_and(|d| (1..=own as u32).contains(&d)) => {
+                let i = c.to_digit(10).unwrap() as usize - 1;
+                self.answer_approval(Approval::Answer(options[i].clone()));
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.typed.push(c);
+                p.sel = own;
+            }
+            KeyCode::Backspace => {
+                p.typed.pop();
+            }
+            KeyCode::Enter if p.sel < own => {
+                let chosen = options[p.sel].clone();
+                self.answer_approval(Approval::Answer(chosen));
+            }
+            KeyCode::Enter if !p.typed.trim().is_empty() => {
+                let text = p.typed.trim().to_string();
+                self.answer_approval(Approval::Answer(text));
+            }
+            _ => {}
+        }
+    }
+
     fn on_app_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Models { provider, result } => {
@@ -1853,11 +1890,16 @@ impl App {
                 s.save();
             }
             RunEvent::NeedApproval { call, args, reply } => {
-                s.rt.approval =
-                    Some(PendingApproval { call, args, reply, shown_at: Instant::now() });
+                let p = PendingApproval::new(call, args, reply);
+                let question = p.is_question();
+                s.rt.approval = Some(p);
                 if !is_current {
                     let t = s.display_title();
-                    self.set_status(tr!("El chat «{t}» necesita tu aprobación", "The chat “{t}” needs your approval"), true);
+                    if question {
+                        self.set_status(tr!("El chat «{t}» tiene una pregunta para ti", "The chat “{t}” has a question for you"), true);
+                    } else {
+                        self.set_status(tr!("El chat «{t}» necesita tu aprobación", "The chat “{t}” needs your approval"), true);
+                    }
                 }
             }
             RunEvent::Notice(text, err) => {
@@ -2007,6 +2049,9 @@ impl App {
         if let Some(p) = &self.cur().rt.approval {
             if p.shown_at.elapsed() < Duration::from_millis(600) {
                 return;
+            }
+            if p.is_question() {
+                return self.question_key(k, ctrl);
             }
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('s') | KeyCode::Enter => {
@@ -2462,6 +2507,23 @@ impl App {
             Hit::OpenPicker => self.open_picker(),
             Hit::PickEntry(i) => self.pick(i),
             Hit::Approve(a) => self.answer_approval(a),
+            Hit::AnswerOption(i) => {
+                let options = self.cur().rt.approval.as_ref().map(|p| crate::tools::question(&p.args).1).unwrap_or_default();
+                if let Some(o) = options.get(i) {
+                    self.answer_approval(Approval::Answer(o.clone()));
+                }
+            }
+            Hit::AnswerOwn => {
+                let typed = self.cur().rt.approval.as_ref().map(|p| p.typed.trim().to_string()).unwrap_or_default();
+                if typed.is_empty() {
+                    let own = self.cur().rt.approval.as_ref().map(|p| crate::tools::question(&p.args).1.len()).unwrap_or(0);
+                    if let Some(p) = self.cur_mut().rt.approval.as_mut() {
+                        p.sel = own;
+                    }
+                } else {
+                    self.answer_approval(Approval::Answer(typed));
+                }
+            }
             Hit::Input => {
                 let r = self.l_input_text;
                 if r.contains(Position { x, y }) {
@@ -3449,12 +3511,10 @@ mod tests {
 
         // Approval dialog: buttons answer the running agent.
         let (reply, mut wait) = tokio::sync::oneshot::channel();
-        app.cur_mut().rt.approval = Some(PendingApproval {
-            call: ToolCall { id: "1".into(), name: crate::tools::SHELL_TOOL.into(), arguments: r#"{"command":"ls -la"}"#.into() },
-            args: serde_json::json!({"command": "ls -la"}),
-            reply,
-            shown_at: Instant::now() - Duration::from_secs(1),
-        });
+        let call = ToolCall { id: "1".into(), name: crate::tools::SHELL_TOOL.into(), arguments: r#"{"command":"ls -la"}"#.into() };
+        let mut p = PendingApproval::new(call, serde_json::json!({"command": "ls -la"}), reply);
+        p.shown_at = Instant::now() - Duration::from_secs(1);
+        app.cur_mut().rt.approval = Some(p);
         let screen = draw(&mut term, &mut app);
         println!("{screen}");
         assert!(screen.contains("Aprobación requerida") && screen.contains("$ ls -la"));
@@ -3464,15 +3524,58 @@ mod tests {
 
         // Freshly shown approvals ignore keys for a moment.
         let (reply, mut wait) = tokio::sync::oneshot::channel();
-        app.cur_mut().rt.approval = Some(PendingApproval {
-            call: ToolCall::default(),
-            args: serde_json::json!({}),
-            reply,
-            shown_at: Instant::now(),
-        });
+        app.cur_mut().rt.approval = Some(PendingApproval::new(ToolCall::default(), serde_json::json!({}), reply));
         app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
         assert!(wait.try_recv().is_err());
         assert!(app.cur().rt.approval.is_some());
+    }
+
+    #[tokio::test]
+    async fn agent_questions() {
+        let mut app = app_with_chats(&["uno"]);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let args = serde_json::json!({"question": "¿Qué base de datos uso?", "options": ["SQLite", "PostgreSQL", " ", "Ninguna"]});
+        let ask = |app: &mut App| {
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            let call = ToolCall { id: "1".into(), name: crate::tools::ASK_USER.into(), arguments: args.to_string() };
+            let mut p = PendingApproval::new(call, args.clone(), reply);
+            p.shown_at = Instant::now() - Duration::from_secs(1);
+            app.cur_mut().rt.approval = Some(p);
+            wait
+        };
+        // The options (the empty one left out) and a line for your own answer.
+        let mut wait = ask(&mut app);
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("El agente pregunta") && screen.contains("¿Qué base de datos uso?"));
+        assert!(screen.contains("1  SQLite") && screen.contains("3  Ninguna") && screen.contains("Otra respuesta"));
+        // A number answers at once.
+        key(&mut app, KeyCode::Char('2'));
+        assert_eq!(wait.try_recv().unwrap(), Approval::Answer("PostgreSQL".into()));
+        assert!(app.cur().rt.approval.is_none());
+
+        // ↑↓ and Enter.
+        let mut wait = ask(&mut app);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(wait.try_recv().unwrap(), Approval::Answer("Ninguna".into()));
+
+        // Typing writes your own answer, digits included once it has begun.
+        let mut wait = ask(&mut app);
+        typ(&mut app, "MySQL 8");
+        assert!(draw(&mut term, &mut app).contains("MySQL 8"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(wait.try_recv().unwrap(), Approval::Answer("MySQL 8".into()));
+
+        // A click on an option; Esc closes it without an answer.
+        let mut wait = ask(&mut app);
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::AnswerOption(0)));
+        assert_eq!(wait.try_recv().unwrap(), Approval::Answer("SQLite".into()));
+        let mut wait = ask(&mut app);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(wait.try_recv().unwrap(), Approval::Deny);
     }
 
     fn key(app: &mut App, code: KeyCode) {

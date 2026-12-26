@@ -508,12 +508,21 @@ mod live {
             };
             format!("{c}; clipboard info: {}", String::from_utf8_lossy(&info).trim())
         };
-        set("read");
-        let c = read_clipboard();
-        assert!(matches!(&c, Clip::Image(b) if *b == std::fs::read(&png).unwrap()), "image: {}", got(&c));
-        set("POSIX file");
-        let c = read_clipboard();
-        assert!(matches!(&c, Clip::Text(t) if t.ends_with("synapsis-clip.png")), "file: {}", got(&c));
+        // The clipboard of GitHub's Macs sometimes comes back empty: up to 3 tries.
+        let check = |what: &str, ok: &dyn Fn(&Clip) -> bool| {
+            for attempt in 1..=3 {
+                set(what);
+                let c = read_clipboard();
+                if ok(&c) {
+                    return;
+                }
+                assert!(attempt < 3, "{what}: {}", got(&c));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        };
+        let image = std::fs::read(&png).unwrap();
+        check("read", &|c| matches!(c, Clip::Image(b) if *b == image));
+        check("POSIX file", &|c| matches!(c, Clip::Text(t) if t.ends_with("synapsis-clip.png")));
         // `copy` itself is replaced in tests: do what it does.
         let mut child = std::process::Command::new("pbcopy")
             .envs(crate::clipboard::UTF8)

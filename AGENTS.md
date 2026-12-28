@@ -124,7 +124,8 @@ cargo run --release                   # open the TUI
    (`git push --follow-tags`). CI checks the tag matches `Cargo.toml` and publishes four programs:
    Linux musl, macOS arm64 and x86_64, Windows x86_64 (zip). `syn update` and the installers download
    the latest release.
-4. Don't tag before CI is green: a tag publishes immediately.
+4. Don't tag before CI is green: a tag publishes immediately, and its run only builds (the tests
+   already passed on `main` with the same code). `rust-cache` keeps compiled dependencies between runs.
 
 GitHub's macOS arm64 runners are often unavailable, so CI uses `macos-26-intel`, which also builds
 the Apple-chip program.

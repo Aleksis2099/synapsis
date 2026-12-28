@@ -63,6 +63,7 @@ async fn run_with(
         max_steps: cfg.max_agent_steps,
         perms: Arc::new(Mutex::new(Perms { mode, ..Default::default() })),
         web: None,
+        explore: agent::explorer(&cfg),
         tx,
     };
     tokio::spawn(agent::run(ctx));
@@ -79,6 +80,7 @@ async fn run_with(
                 let _ = writeln!(out);
                 at_line_start = true;
             }
+            RunEvent::SubStep(step) => eprintln!("  ↳ {step}"),
             RunEvent::ToolRunning(call) => {
                 let args = serde_json::from_str(&call.arguments).unwrap_or_default();
                 eprintln!("⚙ {} {}", call.name, tools::summarize(&call.name, &args));

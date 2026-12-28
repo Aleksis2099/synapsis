@@ -110,6 +110,9 @@ pub struct Config {
     pub agent_prompt: String,
     #[serde(default = "default_steps")]
     pub max_agent_steps: usize,
+    /// `proveedor/modelo` for the `explore` subagent; empty: the chat's model.
+    #[serde(default)]
+    pub explore_model: String,
     /// After the first answer the model gives the chat a name.
     #[serde(default = "yes")]
     pub auto_title: bool,
@@ -173,6 +176,9 @@ system_prompt = ""
 agent_prompt = ""
 # Máximo de pasos (llamadas al modelo) por turno en modo agente.
 max_agent_steps = 60
+# Modelo del subagente explore (busca en el proyecto y resume), p. ej. "anthropic/claude-haiku-5-5".
+# Vacío: el mismo del chat. Con Ollama conviene el mismo: otro modelo local se carga aparte y usa más RAM.
+explore_model = ""
 # Tras la primera respuesta, el modelo le pone nombre al chat (una petición corta más).
 # Con false se queda la primera frase; /title sugiere un nombre cuando quieras.
 auto_title = true
@@ -269,6 +275,9 @@ system_prompt = ""
 agent_prompt = ""
 # Most steps (calls to the model) per turn in agent mode.
 max_agent_steps = 60
+# Model for the explore subagent (searches the project and sums up), e.g. "anthropic/claude-haiku-5-5".
+# Empty: the chat's model. With Ollama the same is best: another local model loads apart and uses more RAM.
+explore_model = ""
 # After the first answer, the model names the chat (one more short request).
 # With false the first sentence stays; /title suggests a name whenever you want.
 auto_title = true

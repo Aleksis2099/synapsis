@@ -894,6 +894,14 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         let mut l = g.clone();
         l.push(Span::styled(tr!("  {spin} ejecutando {name}…", "  {spin} running {name}…"), fg(YELLOW)));
         r.push(Line::from(l));
+        // The explorer's current step.
+        if let Some(step) = &st.sub {
+            let mut l = g.clone();
+            l.push(Span::styled("    ↳ ", fg(FAINT)));
+            let used = spans_w(&l);
+            l.push(Span::styled(trunc(step, width.saturating_sub(used)), fg(DIM)));
+            r.push(Line::from(l));
+        }
     }
     if let Some(p) = &s.rt.approval {
         let mut l = g.clone();

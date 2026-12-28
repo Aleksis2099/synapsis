@@ -1,5 +1,14 @@
 # Cambios
 
+## 0.18.0 — 2026-12-28
+
+- **Subagente `explore`:** para buscar en proyectos grandes, el agente manda a un explorador que solo
+  lee (`list_dir`, `glob`, `grep`, `read_file`) con su propia conversación, y le devuelve solo un
+  informe con archivos y líneas. Así el contexto del agente principal no se llena con lo que leyó.
+  Va uno a la vez dentro de synapsis, sin procesos nuevos. Con `explore_model` en `config.toml` puede
+  usar otro modelo (con Ollama conviene el mismo, para no cargar otro en RAM).
+- `syn -p` muestra también lo que hace el explorador.
+
 ## 0.17.0 — 2026-12-28
 
 - **`syn -p "petición"`:** el agente sin pantalla, para scripts. La respuesta sale por la terminal y

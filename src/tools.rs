@@ -92,6 +92,15 @@ pub fn specs() -> Vec<ToolSpec> {
             }, "required": ["question", "options"]}),
         ),
         t(
+            EXPLORE,
+            "Send a read-only explorer to search the project for you, in its own context: it can list, glob, grep \
+             and read files, and returns only a short report (paths, line numbers, the answer). Use it for broad \
+             searches in large projects, so your context stays small. Describe exactly what to find out.",
+            json!({"type": "object", "properties": {
+                "task": {"type": "string", "description": "What to find out, e.g. 'Where is login validated, and how?'"}
+            }, "required": ["task"]}),
+        ),
+        t(
             TODO,
             "Keep a checklist for a task with 3 or more steps, shown to the user. Each call replaces the whole list: \
              send every task with `done` true or false. Write it when you start and update it as you finish steps.",
@@ -114,6 +123,10 @@ pub const ASK_USER: &str = "ask_user";
 
 /// The agent's checklist for long tasks.
 pub const TODO: &str = "todo";
+
+/// The read-only subagent, and the tools it may use.
+pub const EXPLORE: &str = "explore";
+pub const READ_TOOLS: [&str; 4] = ["list_dir", "glob", "grep", "read_file"];
 
 /// The tasks of a `todo` call, and whether each is done.
 fn todo_items(args: &Value) -> Vec<(String, bool)> {
@@ -199,6 +212,7 @@ pub fn summarize(name: &str, args: &Value) -> String {
     match name {
         SHELL_TOOL => one_line(s(args, "command")),
         ASK_USER => one_line(s(args, "question")),
+        EXPLORE => format!("«{}»", one_line(s(args, "task"))),
         "grep" => {
             let mut out = format!("/{}/", s(args, "pattern"));
             if !s(args, "path").is_empty() {

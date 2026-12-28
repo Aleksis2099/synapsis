@@ -132,6 +132,8 @@ pub enum RunEvent {
     Notice(String, bool),
     ShellDone(Message),
     Summary(Message, Usage),
+    /// What the `explore` subagent is doing now.
+    SubStep(String),
     /// A file as it was before the agent edited or wrote it (None: it did not exist), for /undo.
     Backup(PathBuf, Option<Vec<u8>>),
     Finished,
@@ -160,7 +162,15 @@ pub struct RunCtx {
     pub perms: Arc<Mutex<Perms>>,
     /// Some when web tools are offered (a `/web` message, or used earlier in the chat).
     pub web: Option<crate::config::WebConfig>,
+    /// Another model for `explore` (`explore_model` in config.toml); None: the same one.
+    pub explore: Option<(Client, String)>,
     pub tx: UnboundedSender<AppEvent>,
+}
+
+/// The client and model `explore_model` names, if any.
+pub fn explorer(cfg: &Config) -> Option<(Client, String)> {
+    let (p, m) = cfg.explore_model.trim().split_once('/')?;
+    Some((Client::new(cfg.provider(p)?.clone()), m.to_string()))
 }
 
 impl RunCtx {
@@ -180,7 +190,7 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 "You are an AI coding agent running inside synapsis, a terminal client, on the user's machine.\n\
                  Working directory: {}\nPlatform: {} ({})\nToday's date: {}\n\n\
                  You can inspect and change the user's files and run commands with these tools: \
-                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}, ask_user, todo.\n\n\
+                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}, ask_user, todo, explore.\n\n\
                  Guidelines:\n\
                  - Explore before changing anything: read the relevant files first.\n\
                  - Prefer edit_file for targeted changes; use write_file for new files or full rewrites.\n\
@@ -189,6 +199,9 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                  interactive programs and servers that never exit.\n\
                  - When a decision only the user can make is unclear (approach, scope, a preference), ask with \
                  ask_user and 2 to 4 short options instead of guessing. Don't ask what you can find out yourself.\n\
+                 - To search a large project broadly (where something is defined, how a feature works \
+                 across files), use explore: it searches in its own context and returns only a report, so \
+                 your context stays free. Don't use it to read a file you already know.\n\
                  - For a task with 3 or more steps, keep a checklist with todo: write it at the start and \
                  update it as you finish each step.\n\
                  - Writing files and running commands may need the user's approval; if a call is denied, \
@@ -285,6 +298,88 @@ pub fn git_context(cwd: &std::path::Path) -> Option<String> {
         text.push_str(&format!("\n… {} more", lines.len() - 30));
     }
     Some(format!("Git status when this chat started (it may have changed since):\n{text}"))
+}
+
+/// One request to the model. A short outage should not end a long task: it tries again,
+/// unless something already arrived (`got`).
+async fn request(
+    ctx: &RunCtx,
+    client: &Client,
+    req: &ChatRequest,
+    on: crate::llm::OnEvent<'_>,
+    got: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<crate::llm::Completion> {
+    let mut tries = 0;
+    loop {
+        match client.stream(req, on).await {
+            Ok(done) => return Ok(done),
+            Err(e) => {
+                let why = retryable(&e).filter(|_| tries < RETRY_WAITS.len() && !got.load(std::sync::atomic::Ordering::Relaxed));
+                let Some(why) = why else { return Err(e) };
+                let secs = RETRY_WAITS[tries];
+                tries += 1;
+                ctx.send(RunEvent::Notice(crate::tr!("Reintentando en {secs} s ({why})…", "Retrying in {secs} s ({why})…"), false));
+                let wait = if cfg!(test) { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(secs) };
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+const EXPLORE: &str = "You are an explorer working for another AI coding agent, in the folder {cwd} ({os}). \
+Use list_dir, glob, grep and read_file to do the task it gives you; you can only read. Be efficient: search first, \
+then read only the parts that matter. When asked how something works, find it in the source code and read it: docs \
+alone are not enough. When you are done, reply with a short, exact report: the answer, with file \
+paths and line numbers, and code excerpts only where they matter. Your report is all the other agent will see.";
+
+/// Most steps the explorer takes, and the most of its report the main agent gets.
+const EXPLORE_STEPS: usize = 25;
+const EXPLORE_REPORT: usize = 8_000;
+
+/// `explore`: a subagent with its own conversation and only the read tools. It runs here,
+/// one at a time, and only its final report goes back to the main agent.
+async fn explore(ctx: &RunCtx, args: &Value) -> Result<String, String> {
+    let task = args.get("task").and_then(Value::as_str).unwrap_or_default().trim();
+    if task.is_empty() {
+        return Err("Missing `task`".into());
+    }
+    let (client, model) = ctx.explore.clone().unwrap_or_else(|| (ctx.client.clone(), ctx.model.clone()));
+    let specs: Vec<_> = tools::specs().into_iter().filter(|s| tools::READ_TOOLS.contains(&s.name.as_str())).collect();
+    let system = EXPLORE.replace("{cwd}", &ctx.cwd.display().to_string()).replace("{os}", std::env::consts::OS);
+    let mut messages = vec![Message::user(task)];
+    let got = std::sync::atomic::AtomicBool::new(false);
+    let quiet = |_: StreamEvent| {};
+    for step in 0..EXPLORE_STEPS {
+        if step == EXPLORE_STEPS - 1 {
+            messages.push(Message::user("[Step limit reached: write your report now with what you found.]"));
+        }
+        let req = ChatRequest { model: model.clone(), system: Some(system.clone()), messages: messages.clone(), tools: specs.clone() };
+        let done = request(ctx, &client, &req, &quiet, &got).await.map_err(|e| format!("The explorer failed: {e:#}"))?;
+        let calls = done.message.tool_calls.clone();
+        let text = done.message.content.trim().to_string();
+        messages.push(done.message);
+        if calls.is_empty() || step == EXPLORE_STEPS - 1 {
+            let mut report: String = text.chars().take(EXPLORE_REPORT).collect();
+            if report.len() < text.len() {
+                report.push_str("\n[… report cut]");
+            }
+            return Ok(if report.is_empty() { "The explorer found nothing to report.".into() } else { report });
+        }
+        for call in &calls {
+            let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            ctx.send(RunEvent::SubStep(format!("{} {}", call.name, tools::summarize(&call.name, &args))));
+            let (out, err) = if tools::READ_TOOLS.contains(&call.name.as_str()) {
+                match tools::execute(&call.name, args, ctx.cwd.clone()).await {
+                    Ok(o) => (o, false),
+                    Err(e) => (e, true),
+                }
+            } else {
+                (format!("{} is not available: you can only read.", call.name), true)
+            };
+            messages.push(Message::tool_result(call, out, err));
+        }
+    }
+    unreachable!("the last step returns")
 }
 
 pub async fn run(mut ctx: RunCtx) {
@@ -396,22 +491,7 @@ async fn run_inner(ctx: &mut RunCtx) -> anyhow::Result<()> {
             };
             let _ = tx.send(AppEvent::Run { session: session.clone(), run, ev });
         };
-        // A short outage should not end a long task: try again, unless something already arrived.
-        let mut tries = 0;
-        let done = loop {
-            match ctx.client.stream(&req, &on).await {
-                Ok(done) => break done,
-                Err(e) => {
-                    let why = retryable(&e).filter(|_| tries < RETRY_WAITS.len() && !got.load(std::sync::atomic::Ordering::Relaxed));
-                    let Some(why) = why else { return Err(e) };
-                    let secs = RETRY_WAITS[tries];
-                    tries += 1;
-                    ctx.send(RunEvent::Notice(crate::tr!("Reintentando en {secs} s ({why})…", "Retrying in {secs} s ({why})…"), false));
-                    let wait = if cfg!(test) { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(secs) };
-                    tokio::time::sleep(wait).await;
-                }
-            }
-        };
+        let done = request(ctx, &ctx.client, &req, &on, &got).await?;
         let calls = done.message.tool_calls.clone();
         let stop = done.stop_reason.clone();
         ctx.messages.push(done.message.clone());
@@ -507,6 +587,9 @@ async fn run_tool(
         }
     }
     ctx.send(RunEvent::ToolRunning(call.clone()));
+    if call.name == tools::EXPLORE {
+        return explore(ctx, &args).await;
+    }
     if matches!(call.name.as_str(), "edit_file" | "write_file") {
         backup(ctx, &args);
     }
@@ -553,6 +636,7 @@ mod tests {
             max_steps: 1,
             perms: Default::default(),
             web: None,
+            explore: None,
             tx,
         };
         // Asked even in Plan mode; the answer is the tool's result.
@@ -580,6 +664,93 @@ mod tests {
         let c = ToolCall { id: "1".into(), name: tools::ASK_USER.into(), arguments: "{}".into() };
         assert!(run_tool(&ctx, &specs, &c, false).await.is_err(), "a question is needed");
         assert!(system_prompt(Mode::Agent, &cfg, std::path::Path::new(".")).unwrap().contains("ask_user"));
+    }
+
+    /// OpenAI-compatible server: each request gets the next streamed chunk; the bodies it got.
+    async fn fake_server(chunks: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for chunk in chunks {
+                let (mut s, _) = server.accept().await.unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0; 8192]);
+                let body: Value = loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some((_, b)) = text.split_once("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str(b)
+                    {
+                        break v;
+                    }
+                };
+                log.lock().unwrap().push(body);
+                let out = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                s.write_all((head + &out).as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn explore_subagent() {
+        let dir = std::env::temp_dir().join(format!("synapsis-explore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "uno\nla clave secreta está aquí\n").unwrap();
+        let call = |name: &str, args: Value| json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": "tool_calls"}]});
+        let (url, seen) = fake_server(vec![
+            call("grep", json!({"pattern": "secreta"})),
+            call("bash", json!({"command": "rm a.txt"})),
+            json!({"choices": [{"delta": {"content": "Está en a.txt, línea 2."}, "finish_reason": "stop"}]}),
+        ])
+        .await;
+        let mut cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let p = cfg.providers.iter_mut().find(|p| p.name == "ollama").unwrap();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = RunCtx {
+            session: "t".into(),
+            run: 1,
+            client: Client::new(cfg.provider("ollama").unwrap().clone()),
+            model: "m".into(),
+            mode: Mode::Agent,
+            system: None,
+            messages: vec![],
+            cwd: dir.clone(),
+            max_steps: 1,
+            perms: Default::default(),
+            web: None,
+            explore: None,
+            tx,
+        };
+        let report = explore(&ctx, &json!({"task": "¿Dónde está la clave?"})).await.unwrap();
+        assert_eq!(report, "Está en a.txt, línea 2.");
+        assert!(dir.join("a.txt").exists(), "it can only read");
+        let seen = seen.lock().unwrap();
+        // Its own conversation, the read tools only, and the results of its searches.
+        let tools: Vec<&str> = seen[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(tools, tools::READ_TOOLS);
+        let first = seen[0]["messages"].to_string();
+        assert!(first.contains("explorer working for another AI") && first.contains("¿Dónde está la clave?"));
+        let last = seen[2]["messages"].to_string();
+        assert!(last.contains("a.txt:2:") && last.contains("only read"), "{last}");
+        // What it does is shown while it works.
+        let mut steps = Vec::new();
+        while let Ok(AppEvent::Run { ev: RunEvent::SubStep(s), .. }) = rx.try_recv() {
+            steps.push(s);
+        }
+        assert_eq!(steps, ["grep /secreta/", "bash rm a.txt"]);
+        // The main agent has it; settings choose another model for it.
+        assert!(tools::specs().iter().any(|s| s.name == tools::EXPLORE) && !tools::needs_approval(tools::EXPLORE));
+        assert!(explorer(&cfg).is_none());
+        cfg.explore_model = "ollama/pequeño".into();
+        assert_eq!(explorer(&cfg).unwrap().1, "pequeño");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -642,6 +813,7 @@ mod tests {
             max_steps: 1,
             perms: Default::default(),
             web: None,
+            explore: None,
             tx,
         };
         // (ran, asked): every question is answered with "deny".

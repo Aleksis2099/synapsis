@@ -389,6 +389,19 @@ elige cuánto puede hacer el agente en ese chat:
 - Si la carpeta es un repositorio git, al empezar el chat el agente recibe la rama y un `git status`
   corto. Se toma una sola vez por chat, para que el modelo pueda reutilizar su caché.
 
+### Subagente `explore`
+
+En proyectos grandes, buscar llena el contexto: leer 20 archivos para encontrar algo puede ocupar casi
+todo lo que le cabe a un modelo local. Para eso el agente puede mandar a un **explorador**:
+
+- Trabaja con su propia conversación y **solo puede leer** (`list_dir`, `glob`, `grep`, `read_file`),
+  así que nunca pide permiso. Mientras busca ves lo que hace (`↳ grep /login/`).
+- Al agente principal solo le llega su **informe** (archivos, líneas y la respuesta), no lo que leyó.
+- Va uno a la vez, dentro de synapsis: sin procesos nuevos, y casi sin RAM de más.
+- Usa el mismo modelo del chat. En `config.toml`, `explore_model = "proveedor/modelo"` elige otro
+  (por ejemplo, uno barato de una API). Con Ollama conviene el mismo: otro modelo local se cargaría
+  aparte y usaría más RAM.
+
 ### Preguntas del agente
 
 Cuando hay una decisión que solo tú puedes tomar (qué enfoque, hasta dónde, una preferencia), el

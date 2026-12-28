@@ -233,7 +233,7 @@ mod live_tests {
             session: "t".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
             system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
             messages: vec![Message::user("Create a file named hello.txt containing exactly the text: hola mundo. Then confirm with bash `cat hello.txt`.")],
-            cwd: dir.clone(), max_steps: 8, perms, web: None, tx,
+            cwd: dir.clone(), max_steps: 8, perms, web: None, explore: None, tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
@@ -267,7 +267,7 @@ mod live_tests {
             session: "p".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
             system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
             messages: vec![msg], cwd: dir.clone(), max_steps: 8,
-            perms: Arc::new(Mutex::new(Perms { mode: AgentMode::Plan, ..Default::default() })), web: None, tx,
+            perms: Arc::new(Mutex::new(Perms { mode: AgentMode::Plan, ..Default::default() })), web: None, explore: None, tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         let mut answer = String::new();
@@ -405,7 +405,7 @@ mod live_tests {
         let ctx = RunCtx {
             session: "w".into(), run: 1, client: client("ollama"), model, mode: Mode::Chat,
             system: None, messages: vec![msg], cwd: std::env::temp_dir(), max_steps: 8,
-            perms: Default::default(), web: Some(Default::default()), tx,
+            perms: Default::default(), web: Some(Default::default()), explore: None, tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         let mut answer = String::new();

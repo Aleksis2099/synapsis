@@ -81,6 +81,8 @@ pub struct Streaming {
     pub reasoning: String,
     pub tool_progress: Option<(String, usize)>,
     pub running: Option<ToolCall>,
+    /// What the `explore` subagent is doing now.
+    pub sub: Option<String>,
     /// Set while a `!command` runs; `text` then holds its raw output so far.
     pub shell: Option<String>,
 }

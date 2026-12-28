@@ -387,6 +387,19 @@ agent can do in that chat:
 - If the folder is a git repository, at the start of the chat the agent gets the branch and a short
   `git status`. It is taken once per chat, so the model can reuse its cache.
 
+### The `explore` subagent
+
+In large projects, searching fills the context: reading 20 files to find something can take almost
+all a local model can hold. For that the agent can send an **explorer**:
+
+- It works with its own conversation and **can only read** (`list_dir`, `glob`, `grep`, `read_file`),
+  so it never asks for permission. While it searches you see what it does (`↳ grep /login/`).
+- The main agent gets only its **report** (files, lines and the answer), not what it read.
+- One at a time, inside synapsis: no new processes, and hardly any extra RAM.
+- It uses the chat's model. In `config.toml`, `explore_model = "provider/model"` picks another (for
+  example, a cheap one from an API). With Ollama the same one is best: another local model would load
+  apart and use more RAM.
+
 ### The agent's questions
 
 When there is a decision only you can make (which approach, how far, a preference), the agent asks

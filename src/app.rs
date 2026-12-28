@@ -1796,6 +1796,7 @@ impl App {
                 let used = live(&s.messages).iter().any(|m| m.tool_calls.iter().any(|c| crate::web::is_web_tool(&c.name)));
                 (last_web || used).then(|| self.cfg.web.clone())
             },
+            explore: agent::explorer(&self.cfg),
             tx: self.tx.clone(),
         };
         let s = &mut self.sessions[idx];
@@ -1983,6 +1984,7 @@ impl App {
             }
             RunEvent::ToolResult(m) => {
                 stream.running = None;
+                stream.sub = None;
                 s.push(m);
                 s.save();
             }
@@ -1999,6 +2001,7 @@ impl App {
                     }
                 }
             }
+            RunEvent::SubStep(step) => stream.sub = Some(step),
             RunEvent::Backup(path, before) => match s.rt.undo.last_mut() {
                 Some((r, files)) if *r == run => {
                     if !files.iter().any(|(p, _)| *p == path) {

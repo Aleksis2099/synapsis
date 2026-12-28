@@ -86,15 +86,25 @@ impl Perms {
 
 /// Sent with the user's message rather than in the system prompt, so switching
 /// modes never rewrites what the model already saw.
-/// `/init`: what the agent is asked to do, sent like a skill with the user's notes.
+/// `/init` in a project without AGENTS.md or CLAUDE.md: explore it and write one.
+/// Sent like a skill, with the user's notes.
 pub const INIT: &str = "[/init] Write an AGENTS.md for the project in the working directory: the context an AI \
 coding agent needs before changing anything. First explore: read the README, the build and package files, the \
 layout of the source, the tests and any CI configuration, and find the real commands to build, test and lint. \
 Then write AGENTS.md in the project root, short and specific to this project: what it is, the layout (main \
 folders and files, one line each), how to build, run and test, conventions you can see in the code, and anything \
-surprising. Only facts you checked; no generic advice. If an AGENTS.md or CLAUDE.md already exists, improve it \
-instead of starting over and keep what is still true. Write it in the language of the existing docs. When done, \
+surprising. Only facts you checked; no generic advice. Write it in the language of the existing docs. When done, \
 say in two or three lines what you wrote. The user's notes follow (they may be empty).";
+
+/// `/init` in a project that has its AGENTS.md or CLAUDE.md (already in your instructions):
+/// get to know the project without changing anything.
+pub const INIT_READ: &str = "[/init] Get to know the project in the working directory before the user asks for \
+anything. Its AGENTS.md or CLAUDE.md is in your instructions: read it, then explore what it points to (the \
+README, the build and package files, the layout of the source, the tests) and check that it still matches the \
+code. Change nothing: do not edit or write files, and run only commands that just read (like git log or git \
+status), unless the user's notes below ask for something else. When done, summarize in a few short lines what \
+the project is, how it is built and tested, and anything in the AGENTS.md or CLAUDE.md that looks out of date. \
+The user's notes follow (they may be empty).";
 
 pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not edit or write files or run commands; \
 those tools will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \

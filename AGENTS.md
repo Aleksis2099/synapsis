@@ -30,6 +30,7 @@ src/
   main.rs      arguments, terminal setup, syn --help, --language
   app.rs       state, keyboard, mouse, slash commands (COMMANDS, /init), most tests
   ui.rs        drawing and click areas (Hit); finished agent turns fold into one line
+  input.rs     the multi-line input box: wrapping, mouse positioning, history
   markdown.rs  markdown → styled, wrapped lines (code blocks, tables)
   agent.rs     agent loop, permissions, system prompt, /compact, chat titles
   tools.rs     agent tools (list_dir, glob, grep, read_file, edit_file, write_file, bash/powershell,
@@ -61,6 +62,7 @@ sessions, images, state.json), on every system, Windows included.
 cargo build
 cargo test                            # must pass, with and without network
 cargo test -- --ignored --nocapture   # live tests against a local Ollama (TEST_MODEL=gemma4:e4b)
+cargo run --release                   # open the TUI
 ./install.sh                          # from a clone: builds and installs syn in ~/.local/bin
 ```
 
@@ -74,8 +76,15 @@ cargo test -- --ignored --nocapture   # live tests against a local Ollama (TEST_
   CC_x86_64_pc_windows_gnu=true AR_x86_64_pc_windows_gnu=true cargo check --tests --target x86_64-pc-windows-gnu
   CC_x86_64_apple_darwin=true AR_x86_64_apple_darwin=true cargo check --tests --target x86_64-apple-darwin
   ```
-- Some tests are `#[ignore]` and only run in CI because they replace the system clipboard
-  (`macos_clipboard`, `windows_clipboard`).
+- `--ignored` runs more than the Ollama tests: some need SearXNG and internet (web.rs),
+  `FETCH_COMMAND`, `TEST_IMAGE` (a picture containing "42" and a red shape) or an image in the
+  clipboard. To run one, filter by name.
+- `macos_clipboard` and `windows_clipboard` are `#[ignore]` because they replace the system
+  clipboard: CI runs them, don't run them on the user's machine.
+- CI runs `cargo test --locked`, builds the release programs and tries both installers on them
+  (`SYNAPSIS_RELEASES` and `SYNAPSIS_PREFIX` point them at local files and a scratch folder).
+  It has no lint or format step, and the repo has no rustfmt or clippy config. Lines go well past
+  rustfmt's default width, so don't run `cargo fmt` over the whole project.
 
 ## Rules for changes
 
@@ -91,6 +100,10 @@ cargo test -- --ignored --nocapture   # live tests against a local Ollama (TEST_
 - Platform differences go behind `cfg!(windows)` / `cfg!(target_os = "macos")`, with Unix-only
   APIs under `#[cfg(unix)]`. Commands run through `shell::command` (bash, or PowerShell on Windows).
 - Don't use a version of a crate without checking it builds with Rust 1.89 and `--locked`.
+
+- The user docs are `README.md` (Spanish) and `README.en.md` (English): update both.
+- The agent only loads an `AGENTS.md` or `CLAUDE.md` under 40,000 bytes (`system_prompt` in
+  agent.rs); a bigger one is skipped silently.
 
 ## Security
 

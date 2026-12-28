@@ -390,9 +390,14 @@ If the folder has an `AGENTS.md` or a `CLAUDE.md` (or both), they are added to t
 instructions. It is the place to tell it what it can't see in the code: how to test, which
 conventions there are.
 
-`/init` asks the agent to explore the project and write its `AGENTS.md` (or improve the one there is).
-You can add notes: `/init tests run with make check`. It switches the chat to agent mode if it was in
-chat.
+`/init` gives the agent the project's context before you ask for anything:
+
+- If there is an `AGENTS.md` or `CLAUDE.md`, it reads it, looks through the project **without
+  changing anything** and sums up what it understood (and what looks out of date).
+- If there is none, it explores the project and writes its `AGENTS.md`.
+
+You can add notes: `/init look mostly at the api folder`. It switches the chat to agent mode if it was
+in chat.
 
 ## Skills
 

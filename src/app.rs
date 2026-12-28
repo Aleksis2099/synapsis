@@ -111,7 +111,7 @@ const COMMANDS: &[(&str, &str, &str, &str, SlashKind)] = &[
     ("theme", "", "Cambiar los colores", "Change the colors", SlashKind::Command),
     ("language", "[es|en]", "Cambiar el idioma (español o inglés)", "Change the language (Spanish or English)", SlashKind::Command),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", "Change the working folder", SlashKind::CommandArg),
-    ("init", "[notas]", "Crear o mejorar el AGENTS.md del proyecto", "Create or improve the project's AGENTS.md", SlashKind::Command),
+    ("init", "[notas]", "Darle al agente el contexto del proyecto (lee o crea el AGENTS.md)", "Give the agent the project's context (reads or creates AGENTS.md)", SlashKind::Command),
     ("skills", "", "Ver las skills instaladas", "See the installed skills", SlashKind::Command),
     ("clear", "", "Vaciar este chat", "Empty this chat", SlashKind::Command),
     ("help", "", "Atajos y ayuda", "Shortcuts and help", SlashKind::Command),
@@ -1129,12 +1129,15 @@ impl App {
         let init = text == "/init" || text.starts_with("/init ");
         if init {
             let notes = text["/init".len()..].trim();
-            skill = Some(("init".into(), crate::agent::INIT.into()));
-            content = if notes.is_empty() {
-                t("Crea el AGENTS.md de este proyecto", "Create this project's AGENTS.md").into()
+            // With project instructions it only reads; without them it writes AGENTS.md.
+            let has = ["AGENTS.md", "CLAUDE.md"].iter().any(|f| self.cwd.join(f).is_file());
+            let (body, ask) = if has {
+                (crate::agent::INIT_READ, t("Lee el contexto de este proyecto", "Read this project's context"))
             } else {
-                notes.to_string()
+                (crate::agent::INIT, t("Crea el AGENTS.md de este proyecto", "Create this project's AGENTS.md"))
             };
+            skill = Some(("init".into(), body.into()));
+            content = if notes.is_empty() { ask.into() } else { notes.to_string() };
         } else if !web && let Some(rest) = text.strip_prefix('/') {
             let (name, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if !self.skills.iter().any(|s| s.name == name) {
@@ -3958,6 +3961,8 @@ mod tests {
         assert!(screen.contains("⚡") && screen.contains("resumir  ⧉"), "{screen}");
 
         // /init: a built-in skill, in agent mode, with your notes; from the menu too.
+        // Without AGENTS.md or CLAUDE.md it writes one.
+        app.cwd = root.clone();
         typ(&mut app, "/ini");
         key(&mut app, KeyCode::Enter);
         let m = app.cur().messages.last().unwrap().clone();
@@ -3972,6 +3977,15 @@ mod tests {
         assert_eq!(app.cur().mode, Mode::Agent);
         let sent = prepare_history(&app.cur().messages);
         assert!(sent.last().unwrap().content.starts_with("[/init] Write an AGENTS.md"));
+        // With one, it only reads the project and changes nothing.
+        std::fs::write(root.join("CLAUDE.md"), "Usa pnpm.").unwrap();
+        typ(&mut app, "/init");
+        key(&mut app, KeyCode::Enter);
+        let m = app.cur().messages.last().unwrap().clone();
+        app.stop(app.current);
+        assert_eq!(m.content, "Lee el contexto de este proyecto");
+        let sent = prepare_history(&app.cur().messages);
+        assert!(sent.last().unwrap().content.contains("Change nothing"));
 
         // Without skills nothing extra is sent: plain messages stay plain.
         let plain = Message::user("hola");

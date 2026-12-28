@@ -1,5 +1,11 @@
 # Cambios
 
+## 0.15.1 — 2026-12-28
+
+- `/init` ahora sirve para darle al agente el contexto del proyecto: si ya hay un `AGENTS.md` o un
+  `CLAUDE.md`, lo lee, revisa el proyecto sin cambiar nada (también en modo Auto) y te resume lo que
+  entendió y lo que parezca desactualizado. Solo si no hay ninguno escribe el `AGENTS.md`.
+
 ## 0.15.0 — 2026-12-28
 
 - Las preguntas del agente y los permisos (permitir o denegar un comando o una edición) salen abajo,

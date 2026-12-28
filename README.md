@@ -392,8 +392,13 @@ Funciona en todos los modos, también en *Plan* y *Auto*, porque preguntar no ca
 Si la carpeta tiene un `AGENTS.md` o un `CLAUDE.md` (o los dos), se añaden a las instrucciones del
 agente. Es el sitio para contarle lo que no ve en el código: cómo se prueba, qué convenciones hay.
 
-`/init` le pide al agente que explore el proyecto y escriba su `AGENTS.md` (o que mejore el que ya
-hay). Puedes añadir notas: `/init los tests se corren con make check`. Cambia el chat a modo agente si
+`/init` le da al agente el contexto del proyecto antes de pedirle nada:
+
+- Si ya hay un `AGENTS.md` o `CLAUDE.md`, lo lee, revisa el proyecto **sin cambiar nada** y te
+  resume lo que entendió (y lo que parezca desactualizado).
+- Si no hay ninguno, explora el proyecto y escribe su `AGENTS.md`.
+
+Puedes añadir notas: `/init fíjate sobre todo en la carpeta api`. Cambia el chat a modo agente si
 estabas en chat.
 
 ## Skills

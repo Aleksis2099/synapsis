@@ -705,7 +705,7 @@ mod tests {
             "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": "tool_calls"}]});
         let (url, seen) = fake_server(vec![
             call("grep", json!({"pattern": "secreta"})),
-            call("bash", json!({"command": "rm a.txt"})),
+            call(tools::SHELL_TOOL, json!({"command": "rm a.txt"})),
             json!({"choices": [{"delta": {"content": "Está en a.txt, línea 2."}, "finish_reason": "stop"}]}),
         ])
         .await;
@@ -744,7 +744,7 @@ mod tests {
         while let Ok(AppEvent::Run { ev: RunEvent::SubStep(s), .. }) = rx.try_recv() {
             steps.push(s);
         }
-        assert_eq!(steps, ["grep /secreta/", "bash rm a.txt"]);
+        assert_eq!(steps, ["grep /secreta/".to_string(), format!("{} rm a.txt", tools::SHELL_TOOL)]);
         // The main agent has it; settings choose another model for it.
         assert!(tools::specs().iter().any(|s| s.name == tools::EXPLORE) && !tools::needs_approval(tools::EXPLORE));
         assert!(explorer(&cfg).is_none());

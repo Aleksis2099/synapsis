@@ -382,6 +382,13 @@ elige cuánto puede hacer el agente en ese chat:
   estaban antes; repítelo para ir más atrás. No necesita git. Solo cubre `edit_file` y `write_file`:
   lo que haga con comandos (`bash`) no se deshace, y se olvida al cerrar synapsis.
 
+### Lista de tareas y git
+
+- En tareas de 3 pasos o más, el agente lleva una **lista de tareas** (`todo`) que ves en el chat:
+  `☑ hecho`, `☐ pendiente`. Así no se pierde en tareas largas.
+- Si la carpeta es un repositorio git, al empezar el chat el agente recibe la rama y un `git status`
+  corto. Se toma una sola vez por chat, para que el modelo pueda reutilizar su caché.
+
 ### Preguntas del agente
 
 Cuando hay una decisión que solo tú puedes tomar (qué enfoque, hasta dónde, una preferencia), el
@@ -407,6 +414,20 @@ agente. Es el sitio para contarle lo que no ve en el código: cómo se prueba, q
 
 Puedes añadir notas: `/init fíjate sobre todo en la carpeta api`. Cambia el chat a modo agente si
 estabas en chat.
+
+## Sin pantalla: `syn -p`
+
+Para scripts y tareas automáticas: una petición al agente, y la respuesta sale en la terminal.
+
+```sh
+syn -p "¿qué hace src/main.rs?"
+cat error.log | syn -p "¿por qué falla?"          # lo que llega por stdin va con la petición
+syn -p "arregla el test que falla" --auto         # permite editar y ejecutar sin preguntar
+```
+
+La respuesta va a la salida estándar; las herramientas que usa (`⚙ bash ls`), a la de errores. Sin
+`--auto`, lo que necesitaría permiso se deniega. Usa el último modelo, u otro con `-m`. Sale con
+código 1 si algo falla.
 
 ## Skills
 

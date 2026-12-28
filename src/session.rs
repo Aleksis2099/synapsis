@@ -145,6 +145,8 @@ pub struct Runtime {
     pub undone: Vec<String>,
     /// A message waiting for the automatic summary of a full chat.
     pub after_compact: Option<Message>,
+    /// `git status` of the folder, taken at the chat's first agent message.
+    pub git: Option<(PathBuf, Option<String>)>,
     pub cache: HashMap<usize, (u16, bool, Fold, Rendered)>,
     pub unread: bool,
 }
@@ -165,6 +167,7 @@ impl Default for Runtime {
             undo: Vec::new(),
             undone: Vec::new(),
             after_compact: None,
+            git: None,
             cache: HashMap::new(),
             unread: false,
         }

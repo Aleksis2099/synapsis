@@ -317,6 +317,24 @@ pub struct StartOptions {
     pub resume: bool,
 }
 
+/// Starting model: CLI flag > config default > last used.
+pub fn starting_model(cfg: &Config, state: &State, flag: Option<(String, String)>) -> (String, String) {
+    let (mut provider, mut model) = (cfg.default_provider.clone(), cfg.default_model.clone());
+    if provider.is_empty() {
+        provider = state.provider.clone();
+        model = state.model.clone();
+    }
+    if let Some((p, m)) = flag {
+        provider = p;
+        model = m;
+    }
+    if cfg.provider(&provider).is_none() {
+        provider = cfg.providers.iter().find(|p| p.is_ready()).map(|p| p.name.clone()).unwrap_or_default();
+        model.clear();
+    }
+    (provider, model)
+}
+
 impl App {
     pub fn new(cfg: Config, cwd: PathBuf, opts: StartOptions) -> Self {
         let (tx, rx) = unbounded_channel();
@@ -327,25 +345,7 @@ impl App {
             .map(|p| (p.name.clone(), Client::new(p.clone())))
             .collect();
 
-        // Starting model: CLI flag > config default > last used.
-        let (mut provider, mut model) = (cfg.default_provider.clone(), cfg.default_model.clone());
-        if provider.is_empty() {
-            provider = state.provider.clone();
-            model = state.model.clone();
-        }
-        if let Some((p, m)) = opts.model.clone() {
-            provider = p;
-            model = m;
-        }
-        if cfg.provider(&provider).is_none() {
-            provider = cfg
-                .providers
-                .iter()
-                .find(|p| p.is_ready())
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            model.clear();
-        }
+        let (provider, model) = starting_model(&cfg, &state, opts.model.clone());
         let mode = opts.mode.unwrap_or(cfg.default_mode);
 
         let mut sessions = Session::load_all();
@@ -1768,6 +1768,12 @@ impl App {
     fn start_run(&mut self, idx: usize, compact: bool) {
         let run = self.next_run;
         self.next_run += 1;
+        let cwd = self.cwd.clone();
+        let s = &mut self.sessions[idx];
+        if s.mode == Mode::Agent && s.rt.git.as_ref().is_none_or(|(dir, _)| *dir != cwd) {
+            s.rt.git = Some((cwd.clone(), agent::git_context(&cwd)));
+        }
+        let git = s.rt.git.as_ref().and_then(|(_, g)| g.clone());
         let s = &self.sessions[idx];
         let Some(client) = self.clients.get(&s.provider).cloned() else { return };
         let ctx = RunCtx {
@@ -1776,7 +1782,10 @@ impl App {
             client,
             model: s.model.clone(),
             mode: s.mode,
-            system: agent::system_prompt(s.mode, &self.cfg, &self.cwd),
+            system: agent::system_prompt(s.mode, &self.cfg, &self.cwd).map(|p| match (&git, s.mode) {
+                (Some(g), Mode::Agent) => format!("{p}\n\n{g}"),
+                _ => p,
+            }),
             messages: s.messages.clone(),
             cwd: self.cwd.clone(),
             max_steps: self.cfg.max_agent_steps,
@@ -2783,7 +2792,7 @@ fn real_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::llm::ToolCall;
     use crossterm::event::{MouseEvent, MouseEventKind};
@@ -3230,7 +3239,7 @@ mod tests {
 
     /// OpenAI-compatible server that answers each request with the next reply
     /// (`!` first: HTTP 500), and the bodies it received.
-    async fn fake_model(replies: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    pub(crate) async fn fake_model(replies: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", server.local_addr().unwrap());

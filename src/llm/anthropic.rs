@@ -111,6 +111,20 @@ enum Block {
     Other(Value),
 }
 
+/// Prompt caching: the system prompt (with the tools before it) and the conversation up to
+/// the last message can be read back from the cache on the next request, at a tenth of the
+/// price. Two of the four marks allowed.
+fn mark_cache(body: &mut Value) {
+    let mark = json!({"type": "ephemeral"});
+    if let Some(block) = body["system"].as_array_mut().and_then(|s| s.last_mut()) {
+        block["cache_control"] = mark.clone();
+    }
+    let last = body["messages"].as_array_mut().and_then(|m| m.last_mut()).and_then(|m| m["content"].as_array_mut()).and_then(|c| c.last_mut());
+    if let Some(block) = last.filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+        block["cache_control"] = mark;
+    }
+}
+
 pub async fn stream(
     c: &Client,
     http: &reqwest::Client,
@@ -124,8 +138,9 @@ pub async fn stream(
         "messages": to_wire(&prepare_history(&req.messages), !req.tools.is_empty()),
     });
     if let Some(s) = req.system.as_ref().filter(|s| !s.trim().is_empty()) {
-        body["system"] = json!(s);
+        body["system"] = json!([{"type": "text", "text": s}]);
     }
+    mark_cache(&mut body);
     if !req.tools.is_empty() {
         body["tools"] = req
             .tools
@@ -286,4 +301,33 @@ pub async fn list_models(c: &Client, http: &reqwest::Client) -> Result<Vec<Model
         .as_array()
         .map(|a| a.iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), m["max_input_tokens"].as_u64()))).collect())
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_marks() {
+        let mut body = json!({
+            "system": [{"type": "text", "text": "Eres útil."}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hola"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "¿sí?"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": "ok"}, {"type": "text", "text": "sigue"}]},
+            ],
+        });
+        mark_cache(&mut body);
+        let eph = json!({"type": "ephemeral"});
+        assert_eq!(body["system"][0]["cache_control"], eph);
+        assert_eq!(body["messages"][2]["content"][1]["cache_control"], eph);
+        // Only two marks: the earlier messages stay as they were.
+        assert!(body["messages"][0]["content"][0].get("cache_control").is_none());
+        assert!(body["messages"][2]["content"][0].get("cache_control").is_none());
+        // Without a system prompt, only the conversation.
+        let mut body = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]});
+        mark_cache(&mut body);
+        assert!(body.get("system").is_none_or(Value::is_null));
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], eph);
+    }
 }

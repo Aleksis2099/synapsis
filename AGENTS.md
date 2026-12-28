@@ -34,7 +34,7 @@ src/
   markdown.rs  markdown → styled, wrapped lines (code blocks, tables)
   agent.rs     agent loop, permissions, system prompt, /compact, chat titles
   tools.rs     agent tools (list_dir, glob, grep, read_file, edit_file, write_file, bash/powershell,
-               ask_user: a question with options, shown as a dialog like approvals)
+               ask_user: a question with options, shown as a dialog like approvals; todo: a checklist)
   shell.rs     !command, the shell (bash; PowerShell on Windows), sudo
   connect.rs   /connect wizard and provider presets
   config.rs    config.toml, auth.json (API keys), state.json (UI state, theme, language)
@@ -47,6 +47,7 @@ src/
   skills.rs    skills (~/.config/synapsis/skills/<name>/SKILL.md)
   theme.rs     color themes
   update.rs    syn update
+  print.rs     syn -p: one request to the agent without the screen
   llm/         openai.rs, anthropic.rs, ollama.rs, sse.rs, shared types in mod.rs
 install.sh     installer for Linux, macOS and WSL (downloads a release, or builds a clone)
 install.ps1    installer for Windows

@@ -9,6 +9,7 @@ mod lang;
 mod llm;
 mod markdown;
 mod mentions;
+mod print;
 mod session;
 mod shell;
 mod skills;
@@ -39,6 +40,9 @@ Uso: syn [opciones]
   -r, --resume             Elegir un chat anterior para continuarlo (Enter: el último)
   -a, --agent              Empezar en modo agente
   -m, --model PROV/MODELO  Modelo inicial, p. ej. ollama/qwen3:8b o anthropic/claude-opus-5-5
+  -p, --print PETICIÓN     Hacer una petición al agente sin pantalla e imprimir la respuesta
+                           (para scripts; lo que se pase por stdin se añade a la petición)
+      --auto               Con -p: permitir editar y ejecutar sin preguntar (sin él, se deniega)
   -C, --dir CARPETA        Carpeta de trabajo del agente
   -c, --config ARCHIVO     Archivo de configuración alternativo
       --config-path        Mostrar la ruta de la configuración y salir
@@ -55,6 +59,9 @@ Usage: syn [options]
   -r, --resume             Choose an earlier chat to continue (Enter: the last one)
   -a, --agent              Start in agent mode
   -m, --model PROV/MODEL   Starting model, e.g. ollama/qwen3:8b or anthropic/claude-opus-5-5
+  -p, --print REQUEST      Ask the agent without the screen and print the answer
+                           (for scripts; what comes through stdin is added to the request)
+      --auto               With -p: allow editing and running without asking (without it, denied)
   -C, --dir FOLDER         The agent's working folder
   -c, --config FILE        Another configuration file
       --config-path        Show the path of the configuration and quit
@@ -71,10 +78,12 @@ struct Args {
     opts: StartOptions,
     dir: Option<PathBuf>,
     config: Option<PathBuf>,
+    print: Option<String>,
+    auto: bool,
 }
 
 fn parse_args() -> Result<Option<Args>> {
-    let mut args = Args { opts: StartOptions { mode: None, model: None, resume: false }, dir: None, config: None };
+    let mut args = Args { opts: StartOptions { mode: None, model: None, resume: false }, dir: None, config: None, print: None, auto: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -107,6 +116,10 @@ fn parse_args() -> Result<Option<Args>> {
                 let (p, m) = v.split_once('/').with_context(|| lang::t("--model debe ser PROVEEDOR/MODELO", "--model must be PROVIDER/MODEL"))?;
                 args.opts.model = Some((p.to_string(), m.to_string()));
             }
+            "-p" | "--print" => {
+                args.print = Some(it.next().with_context(|| lang::t("falta la petición de -p", "-p needs a request"))?);
+            }
+            "--auto" => args.auto = true,
             "-C" | "--dir" => args.dir = Some(it.next().with_context(|| lang::t("falta la carpeta", "the folder is missing"))?.into()),
             "-c" | "--config" => args.config = Some(it.next().with_context(|| lang::t("falta el archivo", "the file is missing"))?.into()),
             other => bail!("{}\n\n{}", tr!("opción desconocida: {other}", "unknown option: {other}"), help()),
@@ -138,6 +151,10 @@ async fn main() -> Result<()> {
     }
     let cfg = Config::load(args.config)?;
     let cwd = std::env::current_dir()?;
+    if let Some(prompt) = args.print {
+        let ok = print::run(cfg, cwd, args.opts.model, prompt, args.auto).await?;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
 
     let mut terminal = ratatui::init();
     let kb = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);

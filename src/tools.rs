@@ -91,6 +91,17 @@ pub fn specs() -> Vec<ToolSpec> {
                 "options": {"type": "array", "items": {"type": "string"}, "description": "2 to 4 short choices."}
             }, "required": ["question", "options"]}),
         ),
+        t(
+            TODO,
+            "Keep a checklist for a task with 3 or more steps, shown to the user. Each call replaces the whole list: \
+             send every task with `done` true or false. Write it when you start and update it as you finish steps.",
+            json!({"type": "object", "properties": {
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "task": {"type": "string"},
+                    "done": {"type": "boolean"}
+                }, "required": ["task", "done"]}}
+            }, "required": ["items"]}),
+        ),
     ]
 }
 
@@ -100,6 +111,30 @@ pub const SHELL_TOOL: &str = if cfg!(windows) { "powershell" } else { "bash" };
 
 /// The tool that asks the user a question with options.
 pub const ASK_USER: &str = "ask_user";
+
+/// The agent's checklist for long tasks.
+pub const TODO: &str = "todo";
+
+/// The tasks of a `todo` call, and whether each is done.
+fn todo_items(args: &Value) -> Vec<(String, bool)> {
+    args.get("items")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| Some((i.get("task")?.as_str()?.trim().to_string(), i.get("done").and_then(Value::as_bool).unwrap_or(false))))
+                .filter(|(t, _)| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn todo(args: &Value) -> Result<String, String> {
+    let items = todo_items(args);
+    if items.is_empty() {
+        return Err("`items` is empty: give the tasks as [{\"task\": \"…\", \"done\": false}]".into());
+    }
+    Ok(items.iter().map(|(t, d)| format!("{} {t}", if *d { "☑" } else { "☐" })).collect::<Vec<_>>().join("\n"))
+}
 
 /// The question and its options (empty ones left out, at most 4).
 pub fn question(args: &Value) -> (String, Vec<String>) {
@@ -167,7 +202,7 @@ pub fn summarize(name: &str, args: &Value) -> String {
         "grep" => {
             let mut out = format!("/{}/", s(args, "pattern"));
             if !s(args, "path").is_empty() {
-                out += &format!(" en {}", s(args, "path"));
+                out += &format!("{}{}", crate::lang::t(" en ", " in "), s(args, "path"));
             }
             if !s(args, "include").is_empty() {
                 out += &format!(" ({})", s(args, "include"));
@@ -182,6 +217,11 @@ pub fn summarize(name: &str, args: &Value) -> String {
             if p.is_empty() { ".".into() } else { p.into() }
         }
         "write_file" => crate::tr!("{} ({} líneas)", "{} ({} lines)", s(args, "path"), s(args, "content").lines().count()),
+        TODO => {
+            let items = todo_items(args);
+            let done = items.iter().filter(|(_, d)| *d).count();
+            crate::tr!("{done}/{} hechas", "{done}/{} done", items.len())
+        }
         _ => s(args, "path").to_string(),
     }
 }
@@ -264,6 +304,7 @@ pub async fn execute(name: &str, args: Value, cwd: PathBuf) -> Result<String, St
             .await
             .map_err(|e| e.to_string())?
         }
+        TODO => todo(&args),
         other => Err(format!("Unknown tool: {other}")),
     };
     res.map(truncate_middle)
@@ -530,6 +571,17 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn todo_list() {
+        let args = json!({"items": [{"task": "Leer el código", "done": true}, {"task": "Escribir tests", "done": false}, {"task": " "}]});
+        let out = execute(TODO, args.clone(), std::env::temp_dir()).await.unwrap();
+        assert_eq!(out, "☑ Leer el código\n☐ Escribir tests");
+        assert_eq!(summarize(TODO, &args), "1/2 hechas");
+        assert!(!needs_approval(TODO));
+        assert!(execute(TODO, json!({"items": []}), std::env::temp_dir()).await.is_err());
+        assert!(specs().iter().any(|s| s.name == TODO));
+    }
 
     #[test]
     fn tolerant_edits() {

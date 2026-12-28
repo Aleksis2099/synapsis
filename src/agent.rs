@@ -84,8 +84,6 @@ impl Perms {
     }
 }
 
-/// Sent with the user's message rather than in the system prompt, so switching
-/// modes never rewrites what the model already saw.
 /// `/init` in a project without AGENTS.md or CLAUDE.md: explore it and write one.
 /// Sent like a skill, with the user's notes.
 pub const INIT: &str = "[/init] Write an AGENTS.md for the project in the working directory: the context an AI \
@@ -106,6 +104,8 @@ status), unless the user's notes below ask for something else. When done, summar
 the project is, how it is built and tested, and anything in the AGENTS.md or CLAUDE.md that looks out of date. \
 The user's notes follow (they may be empty).";
 
+/// Sent with the user's message rather than in the system prompt, so switching
+/// modes never rewrites what the model already saw.
 pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not edit or write files or run commands; \
 those tools will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \
 change, what changes, how to verify) and stop. The user will turn plan mode off when they want it done.]";
@@ -180,7 +180,7 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 "You are an AI coding agent running inside synapsis, a terminal client, on the user's machine.\n\
                  Working directory: {}\nPlatform: {} ({})\nToday's date: {}\n\n\
                  You can inspect and change the user's files and run commands with these tools: \
-                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}, ask_user.\n\n\
+                 list_dir, glob, grep, read_file, edit_file, write_file, {shell}, ask_user, todo.\n\n\
                  Guidelines:\n\
                  - Explore before changing anything: read the relevant files first.\n\
                  - Prefer edit_file for targeted changes; use write_file for new files or full rewrites.\n\
@@ -189,6 +189,8 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                  interactive programs and servers that never exit.\n\
                  - When a decision only the user can make is unclear (approach, scope, a preference), ask with \
                  ask_user and 2 to 4 short options instead of guessing. Don't ask what you can find out yourself.\n\
+                 - For a task with 3 or more steps, keep a checklist with todo: write it at the start and \
+                 update it as you finish each step.\n\
                  - Writing files and running commands may need the user's approval; if a call is denied, \
                  adapt or ask the user what they want.\n\
                  - Verify your work (build, tests) when it is reasonable to do so.\n\
@@ -250,6 +252,39 @@ fn retryable(e: &anyhow::Error) -> Option<String> {
     }
     let net = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()));
     net.then(|| crate::lang::t("sin conexión", "no connection").to_string())
+}
+
+/// The branch and changed files, for the agent's instructions. Taken once per chat:
+/// a system prompt that changes on every message would lose the provider's cache.
+pub fn git_context(cwd: &std::path::Path) -> Option<String> {
+    let mut child = std::process::Command::new("git")
+        .args(["status", "--short", "--branch"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) if status.success() => break,
+            Some(_) => return None,
+            None if start.elapsed() > std::time::Duration::from_secs(2) => {
+                let _ = child.kill();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    let lines: Vec<&str> = out.lines().collect();
+    let mut text = lines.iter().take(30).copied().collect::<Vec<_>>().join("\n");
+    if lines.len() > 30 {
+        text.push_str(&format!("\n… {} more", lines.len() - 30));
+    }
+    Some(format!("Git status when this chat started (it may have changed since):\n{text}"))
 }
 
 pub async fn run(mut ctx: RunCtx) {
@@ -545,6 +580,21 @@ mod tests {
         let c = ToolCall { id: "1".into(), name: tools::ASK_USER.into(), arguments: "{}".into() };
         assert!(run_tool(&ctx, &specs, &c, false).await.is_err(), "a question is needed");
         assert!(system_prompt(Mode::Agent, &cfg, std::path::Path::new(".")).unwrap().contains("ask_user"));
+    }
+
+    #[test]
+    fn git_status_in_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("synapsis-git-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(git_context(&dir).is_none(), "not a repository");
+        let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status();
+        if !init.is_ok_and(|s| s.success()) {
+            return; // no git here
+        }
+        std::fs::write(dir.join("nuevo.txt"), "x").unwrap();
+        let g = git_context(&dir).unwrap();
+        assert!(g.starts_with("Git status when this chat started") && g.contains("## ") && g.contains("?? nuevo.txt"), "{g}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

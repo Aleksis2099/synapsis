@@ -1,5 +1,17 @@
 # Cambios
 
+## 0.17.0 — 2026-12-28
+
+- **`syn -p "petición"`:** el agente sin pantalla, para scripts. La respuesta sale por la terminal y
+  lo que llegue por stdin va con la petición (`cat error.log | syn -p "¿por qué falla?"`). Sin
+  `--auto` no edita ni ejecuta nada.
+- **Lista de tareas:** en tareas de 3 pasos o más, el agente apunta los pasos y los va marcando
+  (`☑`/`☐`) en el chat.
+- **Git en el contexto:** en un repositorio, el agente recibe al empezar la rama y un `git status`
+  corto, una sola vez por chat.
+- **Caché de Anthropic:** con la API de Anthropic, lo que se repite en cada turno del agente se lee de
+  la caché, que cuesta una décima parte. Las APIs tipo OpenAI ya lo hacían solas.
+
 ## 0.16.0 — 2026-12-28
 
 Para usar el agente en proyectos reales con más tranquilidad:

@@ -636,7 +636,9 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             let g = gutter(PURPLE);
             let st = if m.is_error { fg(RED) } else { fg(DIM) };
             let lines: Vec<&str> = m.content.trim_end().lines().collect();
-            let limit = if expanded { 400 } else { 3 };
+            // The agent's checklist is short and worth seeing whole.
+            let todo = m.tool_name.as_deref() == Some(tools::TODO) && !m.is_error;
+            let limit = if expanded || todo { 400 } else { 3 };
             if lines.is_empty() {
                 let mut l = g.clone();
                 l.push(Span::styled(t("  ↳ (sin salida)", "  ↳ (no output)"), st));
@@ -656,7 +658,7 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
                     r.push(Line::from(first));
                 }
             }
-            if lines.len() > 3 {
+            if lines.len() > 3 && !(todo && lines.len() <= limit) {
                 let label = if expanded && lines.len() <= limit {
                     t("▴ ocultar", "▴ hide").to_string()
                 } else if expanded {

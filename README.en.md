@@ -380,6 +380,13 @@ agent can do in that chat:
   it to go further back. It needs no git. It covers only `edit_file` and `write_file`: what it does
   with commands (`bash`) is not undone, and it is forgotten when synapsis closes.
 
+### Task list and git
+
+- In tasks of 3 or more steps, the agent keeps a **task list** (`todo`) that you see in the chat:
+  `☑ done`, `☐ pending`. That way it doesn't get lost in long tasks.
+- If the folder is a git repository, at the start of the chat the agent gets the branch and a short
+  `git status`. It is taken once per chat, so the model can reuse its cache.
+
 ### The agent's questions
 
 When there is a decision only you can make (which approach, how far, a preference), the agent asks
@@ -405,6 +412,20 @@ conventions there are.
 
 You can add notes: `/init look mostly at the api folder`. It switches the chat to agent mode if it was
 in chat.
+
+## Without the screen: `syn -p`
+
+For scripts and automated tasks: one request to the agent, and the answer comes out in the terminal.
+
+```sh
+syn -p "what does src/main.rs do?"
+cat error.log | syn -p "why does it fail?"       # what comes through stdin goes with the request
+syn -p "fix the failing test" --auto             # allows editing and running without asking
+```
+
+The answer goes to standard output; the tools it uses (`⚙ bash ls`), to standard error. Without
+`--auto`, what would need permission is denied. It uses the last model, or another with `-m`. It
+exits with code 1 if something fails.
 
 ## Skills
 

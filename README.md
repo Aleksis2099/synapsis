@@ -217,7 +217,7 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Idioma
 
@@ -364,8 +364,11 @@ elige cuánto puede hacer el agente en ese chat:
 | **Plan** | Bloqueado | Bloqueado |
 | **Auto** | Sin preguntar | Sin preguntar |
 
-- Al pedir permiso muestra una vista previa (diff o comando) para **Permitir**, **Permitir siempre**
-  (esa herramienta, en ese chat) o **Denegar**.
+- Al pedir permiso muestra, en el lugar de la barra de escribir, una vista previa (diff o comando)
+  para **Permitir**, **Permitir siempre** (esa herramienta, en ese chat) o **Denegar**.
+- Cuando termina, su pensamiento y las herramientas que usó quedan **plegados** en una línea
+  (`▸ Pensamiento y 5 herramientas (bash ×5) · clic para ver`), para que leas la respuesta sin
+  estorbos. Un clic los abre; otro, los vuelve a plegar. Mientras trabaja los ves abiertos.
 - En **Plan** el agente investiga y te propone los pasos. Cuando te convenza, pulsa `Tab` para salir
   de Plan y pídele que lo haga.
 - El cambio se aplica al momento, aunque el agente esté trabajando. En ese caso `Tab` se salta
@@ -375,7 +378,8 @@ elige cuánto puede hacer el agente en ese chat:
 ### Preguntas del agente
 
 Cuando hay una decisión que solo tú puedes tomar (qué enfoque, hasta dónde, una preferencia), el
-agente te pregunta con `ask_user` y aparece un cuadro con 2 a 4 opciones:
+agente te pregunta con `ask_user` y aparece, abajo, en lugar de la barra de escribir, un cuadro con 2
+a 4 opciones:
 
 - Pulsa el **número** de una opción, o muévete con `↑↓` y pulsa Enter. También vale un clic.
 - **Escribe** para dar tu propia respuesta y pulsa Enter.
@@ -383,7 +387,14 @@ agente te pregunta con `ask_user` y aparece un cuadro con 2 a 4 opciones:
 
 Funciona en todos los modos, también en *Plan* y *Auto*, porque preguntar no cambia nada.
 
-Si la carpeta tiene un `AGENTS.md` o `CLAUDE.md`, se añade a las instrucciones.
+### `AGENTS.md`, `CLAUDE.md` y `/init`
+
+Si la carpeta tiene un `AGENTS.md` o un `CLAUDE.md` (o los dos), se añaden a las instrucciones del
+agente. Es el sitio para contarle lo que no ve en el código: cómo se prueba, qué convenciones hay.
+
+`/init` le pide al agente que explore el proyecto y escriba su `AGENTS.md` (o que mejore el que ya
+hay). Puedes añadir notas: `/init los tests se corren con make check`. Cambia el chat a modo agente si
+estabas en chat.
 
 ## Skills
 

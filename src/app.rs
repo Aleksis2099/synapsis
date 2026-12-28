@@ -57,6 +57,7 @@ pub enum Hit {
     Stop,
     Copy(String),
     ToggleExpand(usize),
+    ToggleTurn(usize),
     CycleAgentMode,
     Help,
     Divider,
@@ -110,6 +111,7 @@ const COMMANDS: &[(&str, &str, &str, &str, SlashKind)] = &[
     ("theme", "", "Cambiar los colores", "Change the colors", SlashKind::Command),
     ("language", "[es|en]", "Cambiar el idioma (español o inglés)", "Change the language (Spanish or English)", SlashKind::Command),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", "Change the working folder", SlashKind::CommandArg),
+    ("init", "[notas]", "Crear o mejorar el AGENTS.md del proyecto", "Create or improve the project's AGENTS.md", SlashKind::Command),
     ("skills", "", "Ver las skills instaladas", "See the installed skills", SlashKind::Command),
     ("clear", "", "Vaciar este chat", "Empty this chat", SlashKind::Command),
     ("help", "", "Atajos y ayuda", "Shortcuts and help", SlashKind::Command),
@@ -1123,7 +1125,17 @@ impl App {
         }
         // `/skill petición`: the skill's instructions go with this message only.
         let mut skill: Option<(String, String)> = None;
-        if !web && let Some(rest) = text.strip_prefix('/') {
+        // `/init [notas]`: a built-in skill that writes the project's AGENTS.md.
+        let init = text == "/init" || text.starts_with("/init ");
+        if init {
+            let notes = text["/init".len()..].trim();
+            skill = Some(("init".into(), crate::agent::INIT.into()));
+            content = if notes.is_empty() {
+                t("Crea el AGENTS.md de este proyecto", "Create this project's AGENTS.md").into()
+            } else {
+                notes.to_string()
+            };
+        } else if !web && let Some(rest) = text.strip_prefix('/') {
             let (name, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if !self.skills.iter().any(|s| s.name == name) {
                 self.skills = skills::discover_in(&self.skills_dir);
@@ -1163,6 +1175,10 @@ impl App {
         }
         if !self.model_ready() {
             return;
+        }
+        // Only the agent has tools to read the project and write the file.
+        if init && self.cur().mode != Mode::Agent {
+            self.set_mode(Mode::Agent);
         }
         self.input.push_history(text.clone());
         self.input.clear();
@@ -1276,6 +1292,7 @@ impl App {
         s.messages.extend(tail.into_iter().filter(|m| m.role == Role::Shell));
         s.rt.cache.clear();
         s.rt.expanded.clear();
+        s.rt.open_turns.clear();
         s.save();
         self.selection = None;
         self.bring_to_front();
@@ -1381,6 +1398,8 @@ impl App {
                     s.messages.clear();
                     s.rt.cache.clear();
                     s.rt.expanded.clear();
+                    s.rt.open_turns.clear();
+        s.rt.open_turns.clear();
                     s.usage = Default::default();
                     if !s.renamed {
                         s.title.clear();
@@ -1440,6 +1459,7 @@ impl App {
                     "[nombre]" => t(args, "[name]"),
                     "<pregunta>" => t(args, "<question>"),
                     "<carpeta>" => t(args, "<folder>"),
+                    "[notas]" => t(args, "[notes]"),
                     _ => args,
                 };
                 SlashItem { name: name.into(), args, desc: t(es, en).into(), kind }
@@ -1516,7 +1536,12 @@ impl App {
         match item.kind {
             SlashKind::Command => {
                 self.input.clear();
-                self.slash_command(&format!("/{}", item.name));
+                let cmd = format!("/{}", item.name);
+                // Commands that send a message (`/init`) go through send().
+                if !self.slash_command(&cmd) {
+                    self.input.set_text(&cmd);
+                    self.send();
+                }
             }
             SlashKind::CommandArg | SlashKind::Skill => self.input.set_text(&format!("/{} ", item.name)),
         }
@@ -2266,8 +2291,9 @@ impl App {
                 self.selection = None;
                 self.pending_click = None;
                 let Some(hit) = self.hit_at(x, y) else { return };
-                let free = matches!(self.modal, Modal::None) && self.cur().rt.approval.is_none();
-                if free && matches!(hit, Hit::Messages | Hit::Copy(_) | Hit::ToggleExpand(_)) {
+                // The chat stays readable while the agent waits for an answer below it.
+                let free = matches!(self.modal, Modal::None);
+                if free && matches!(hit, Hit::Messages | Hit::Copy(_) | Hit::ToggleExpand(_) | Hit::ToggleTurn(_)) {
                     // Wait for mouse-up: a drag selects text instead of clicking.
                     let p = self.sel_point(SelArea::Messages, x, y);
                     self.selection = Some(Selection { area: SelArea::Messages, anchor: p, head: p, dragging: true, moved: false });
@@ -2431,7 +2457,7 @@ impl App {
             }
             return;
         }
-        if !matches!(self.modal, Modal::None) || self.cur().rt.approval.is_some() {
+        if !matches!(self.modal, Modal::None) {
             return;
         }
         if self.l_mention.contains(pos) && !self.mention_items().is_empty() {
@@ -2463,6 +2489,24 @@ impl App {
     }
 
     fn click(&mut self, hit: Hit, x: u16, y: u16) {
+        // While a question or approval waits, only it and the chat above it respond.
+        let waiting = self.cur().rt.approval.is_some();
+        if waiting
+            && !matches!(
+                hit,
+                Hit::Approve(_)
+                    | Hit::AnswerOption(_)
+                    | Hit::AnswerOwn
+                    | Hit::ModalBody
+                    | Hit::Messages
+                    | Hit::Copy(_)
+                    | Hit::ToggleExpand(_)
+                    | Hit::ToggleTurn(_)
+                    | Hit::Scrollbar
+            )
+        {
+            return;
+        }
         match hit {
             Hit::NewSession => self.new_session(),
             Hit::SelectSession(i) => {
@@ -2542,6 +2586,12 @@ impl App {
                     rt.expanded.insert(i);
                 }
                 rt.cache.remove(&i);
+            }
+            Hit::ToggleTurn(t) => {
+                let rt = &mut self.cur_mut().rt;
+                if !rt.open_turns.remove(&t) {
+                    rt.open_turns.insert(t);
+                }
             }
             Hit::CycleAgentMode => self.cycle_agent_mode(),
             Hit::Help => self.modal = Modal::Help,
@@ -3549,6 +3599,10 @@ mod tests {
         println!("{screen}");
         assert!(screen.contains("El agente pregunta") && screen.contains("¿Qué base de datos uso?"));
         assert!(screen.contains("1  SQLite") && screen.contains("3  Ninguna") && screen.contains("Otra respuesta"));
+        // It takes the place of the input, at the bottom, above the status line.
+        assert_eq!(find_on_screen(&screen, "Esc cerrar ╯").1, 38, "{screen}");
+        assert!(find_on_screen(&screen, "El agente pregunta").1 > 25);
+        assert!(app.l_input.width == 0 && !screen.contains("Enviar"));
         // A number answers at once.
         key(&mut app, KeyCode::Char('2'));
         assert_eq!(wait.try_recv().unwrap(), Approval::Answer("PostgreSQL".into()));
@@ -3576,6 +3630,60 @@ mod tests {
         let mut wait = ask(&mut app);
         key(&mut app, KeyCode::Esc);
         assert_eq!(wait.try_recv().unwrap(), Approval::Deny);
+    }
+
+    #[tokio::test]
+    async fn agent_turns_fold() {
+        let mut app = app_with_chats(&[]);
+        let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        let call = |id: &str, name: &str, args: &str| ToolCall { id: id.into(), name: name.into(), arguments: args.into() };
+        let mut a1 = Message::new(Role::Assistant, "Miro la carpeta");
+        a1.reasoning = "pienso en ello".into();
+        a1.tool_calls = vec![call("1", "bash", r#"{"command":"ls"}"#)];
+        let t1 = Message::tool_result(&a1.tool_calls[0], "salida-uno\nb\nc", false);
+        let mut a2 = Message::new(Role::Assistant, "");
+        a2.tool_calls = vec![call("2", "bash", r#"{"command":"pwd"}"#), call("3", "read_file", r#"{"path":"x.txt"}"#)];
+        let t2 = Message::tool_result(&a2.tool_calls[0], "/home", false);
+        let t3 = Message::tool_result(&a2.tool_calls[1], "contenido-x", false);
+        let mut done = Message::new(Role::Assistant, "Respuesta final");
+        done.reasoning = "ya sé".into();
+        let s = app.cur_mut();
+        s.mode = Mode::Agent;
+        for m in [Message::user("revisa"), a1, t1, a2, t2, t3, done] {
+            s.push(m);
+        }
+        assert_eq!(crate::session::turns(&s.messages), vec![None, Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)]);
+
+        // Done: one line sums up the work; the answer is shown whole.
+        let screen = draw(&mut term, &mut app);
+        println!("{screen}");
+        assert!(screen.contains("▸ Pensamiento y 3 herramientas (bash ×2, read_file) · clic para ver"), "{screen}");
+        assert!(screen.contains("Respuesta final"));
+        for hidden in ["Miro la carpeta", "salida-uno", "contenido-x", "Pensamiento · 1"] {
+            assert!(!screen.contains(hidden), "{hidden}");
+        }
+        click(&mut app, |h| matches!(h, Hit::Copy(_)));
+        assert_eq!(copied(), "Respuesta final", "copy takes the answer you see");
+        // A click opens it, as it was; another one folds it.
+        click(&mut app, |h| matches!(h, Hit::ToggleTurn(1)));
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Trabajo del agente") && screen.contains("salida-uno") && screen.contains("Miro la carpeta"));
+        assert!(screen.contains("Respuesta final") && screen.contains("Pensamiento · 1"));
+        click(&mut app, |h| matches!(h, Hit::ToggleTurn(1)));
+        assert!(!draw(&mut term, &mut app).contains("salida-uno"));
+
+        // While the agent works, its turn stays open.
+        app.cur_mut().rt.task = Some(tokio::spawn(std::future::pending::<()>()));
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("salida-uno") && !screen.contains("Trabajo del agente"), "{screen}");
+        app.cur_mut().rt.task.take().unwrap().abort();
+        assert!(draw(&mut term, &mut app).contains("▸ Pensamiento y 3"));
+
+        // English.
+        crate::lang::set(crate::lang::Lang::En);
+        let screen = draw(&mut term, &mut app);
+        crate::lang::set(crate::lang::Lang::Es);
+        assert!(screen.contains("▸ Thinking and 3 tools (bash ×2, read_file) · click to show"), "{screen}");
     }
 
     fn key(app: &mut App, code: KeyCode) {
@@ -3848,6 +3956,22 @@ mod tests {
         assert!(sent.contains("Resume en 3 puntos.") && sent.ends_with("este artículo largo"));
         let screen = draw(&mut term, &mut app);
         assert!(screen.contains("⚡") && screen.contains("resumir  ⧉"), "{screen}");
+
+        // /init: a built-in skill, in agent mode, with your notes; from the menu too.
+        typ(&mut app, "/ini");
+        key(&mut app, KeyCode::Enter);
+        let m = app.cur().messages.last().unwrap().clone();
+        app.stop(app.current);
+        assert_eq!((m.skill.as_deref(), m.content.as_str()), (Some("init"), "Crea el AGENTS.md de este proyecto"));
+        app.set_mode(Mode::Chat);
+        typ(&mut app, "/init usa pnpm");
+        key(&mut app, KeyCode::Enter);
+        let m = app.cur().messages.last().unwrap().clone();
+        app.stop(app.current);
+        assert_eq!((m.skill.as_deref(), m.content.as_str()), (Some("init"), "usa pnpm"));
+        assert_eq!(app.cur().mode, Mode::Agent);
+        let sent = prepare_history(&app.cur().messages);
+        assert!(sent.last().unwrap().content.starts_with("[/init] Write an AGENTS.md"));
 
         // Without skills nothing extra is sent: plain messages stay plain.
         let plain = Message::user("hola");

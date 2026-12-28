@@ -86,6 +86,16 @@ impl Perms {
 
 /// Sent with the user's message rather than in the system prompt, so switching
 /// modes never rewrites what the model already saw.
+/// `/init`: what the agent is asked to do, sent like a skill with the user's notes.
+pub const INIT: &str = "[/init] Write an AGENTS.md for the project in the working directory: the context an AI \
+coding agent needs before changing anything. First explore: read the README, the build and package files, the \
+layout of the source, the tests and any CI configuration, and find the real commands to build, test and lint. \
+Then write AGENTS.md in the project root, short and specific to this project: what it is, the layout (main \
+folders and files, one line each), how to build, run and test, conventions you can see in the code, and anything \
+surprising. Only facts you checked; no generic advice. If an AGENTS.md or CLAUDE.md already exists, improve it \
+instead of starting over and keep what is still true. Write it in the language of the existing docs. When done, \
+say in two or three lines what you wrote. The user's notes follow (they may be empty).";
+
 pub const PLAN_ON: &str = "[Plan mode is on: this is read-only. Do not edit or write files or run commands; \
 those tools will be refused. Explore with the read tools, then answer with a concrete step-by-step plan (files to \
 change, what changes, how to verify) and stop. The user will turn plan mode off when they want it done.]";
@@ -179,14 +189,17 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
                 shell = tools::SHELL_TOOL,
                 windows = if cfg!(windows) { " Commands run in PowerShell, not bash." } else { "" },
             );
+            // Both, when a project has both (and they are not the same file).
+            let mut seen: Vec<String> = Vec::new();
             for name in ["AGENTS.md", "CLAUDE.md"] {
                 let path = cwd.join(name);
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && !text.trim().is_empty()
                     && text.len() < 40_000
+                    && !seen.iter().any(|s| s.trim() == text.trim())
                 {
                     p.push_str(&format!("\n\nProject instructions from {name}:\n{text}"));
-                    break;
+                    seen.push(text);
                 }
             }
             if !cfg.agent_prompt.trim().is_empty() {
@@ -470,6 +483,24 @@ mod tests {
         let c = ToolCall { id: "1".into(), name: tools::ASK_USER.into(), arguments: "{}".into() };
         assert!(run_tool(&ctx, &specs, &c, false).await.is_err(), "a question is needed");
         assert!(system_prompt(Mode::Agent, &cfg, std::path::Path::new(".")).unwrap().contains("ask_user"));
+    }
+
+    #[test]
+    fn project_instructions() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let dir = std::env::temp_dir().join(format!("synapsis-md-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = || system_prompt(Mode::Agent, &cfg, &dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Usa pnpm.").unwrap();
+        assert!(prompt().contains("from AGENTS.md:\nUsa pnpm."));
+        // Both files, when they say different things; once, when they are the same.
+        std::fs::write(dir.join("CLAUDE.md"), "Tests con vitest.").unwrap();
+        let p = prompt();
+        assert!(p.contains("Usa pnpm.") && p.contains("from CLAUDE.md:\nTests con vitest."));
+        std::fs::write(dir.join("CLAUDE.md"), "Usa pnpm.\n").unwrap();
+        assert_eq!(prompt().matches("Usa pnpm.").count(), 1);
+        assert!(system_prompt(Mode::Chat, &cfg, &dir).is_none_or(|p| !p.contains("pnpm")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -85,6 +85,47 @@ pub struct Streaming {
     pub shell: Option<String>,
 }
 
+/// How a message is drawn inside an agent turn with tools.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Fold {
+    /// Not in a turn, or in one that is open.
+    None,
+    /// First message of an open turn: a line to fold it again.
+    OpenStart(usize),
+    /// First message of a folded turn: one line that sums up the work, and
+    /// the final answer, for the copy button.
+    Start(usize, String, String),
+    /// Work inside a folded turn: not drawn.
+    Hidden,
+    /// The answer that ends a folded turn: drawn without its thinking.
+    Final,
+}
+
+/// For each message, the first message of the agent turn with tools it is part of:
+/// from an answer that calls tools to the answer that calls none.
+pub fn turns(msgs: &[Message]) -> Vec<Option<usize>> {
+    let mut out = vec![None; msgs.len()];
+    let mut cur: Option<usize> = None;
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role {
+            Role::Assistant if cur.is_some() => {
+                out[i] = cur;
+                if m.tool_calls.is_empty() {
+                    cur = None;
+                }
+            }
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                cur = Some(i);
+                out[i] = cur;
+            }
+            Role::Tool | Role::Notice => out[i] = cur,
+            Role::Assistant => {}
+            _ => cur = None,
+        }
+    }
+    out
+}
+
 /// State that only lives while the app runs.
 pub struct Runtime {
     pub task: Option<JoinHandle<()>>,
@@ -96,7 +137,9 @@ pub struct Runtime {
     pub max_scroll: usize,
     pub follow: bool,
     pub expanded: HashSet<usize>,
-    pub cache: HashMap<usize, (u16, bool, Rendered)>,
+    /// Agent turns (by their first message) opened by the user; the rest stay folded.
+    pub open_turns: HashSet<usize>,
+    pub cache: HashMap<usize, (u16, bool, Fold, Rendered)>,
     pub unread: bool,
 }
 
@@ -112,6 +155,7 @@ impl Default for Runtime {
             max_scroll: 0,
             follow: true,
             expanded: HashSet::new(),
+            open_turns: HashSet::new(),
             cache: HashMap::new(),
             unread: false,
         }

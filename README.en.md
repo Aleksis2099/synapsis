@@ -216,7 +216,7 @@ In the model list (`Ctrl+P`) you can type `provider/model` to use a model that i
 | Ctrl+Q | Quit |
 
 Typing `/` opens a menu with every command and your skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Language
 
@@ -362,8 +362,11 @@ agent can do in that chat:
 | **Plan** | Blocked | Blocked |
 | **Auto** | Without asking | Without asking |
 
-- When it asks, it shows a preview (diff or command) to **Allow**, **Always allow** (that tool, in
-  that chat) or **Deny**.
+- When it asks, it shows, in place of the input, a preview (diff or command) to **Allow**, **Always
+  allow** (that tool, in that chat) or **Deny**.
+- When it is done, its thinking and the tools it used are **folded** into one line
+  (`▸ Thinking and 5 tools (bash ×5) · click to show`), so you can read the answer without clutter.
+  A click opens them; another folds them again. While it works you see them open.
 - In **Plan** the agent investigates and proposes the steps. When you're convinced, press `Tab` to
   leave Plan and ask it to do it.
 - The change applies right away, even while the agent works. Then `Tab` skips *Auto*, so it isn't
@@ -373,7 +376,7 @@ agent can do in that chat:
 ### The agent's questions
 
 When there is a decision only you can make (which approach, how far, a preference), the agent asks
-you with `ask_user` and a box with 2 to 4 options appears:
+you with `ask_user` and a box with 2 to 4 options appears at the bottom, in place of the input:
 
 - Press an option's **number**, or move with `↑↓` and press Enter. A click works too.
 - **Type** to give your own answer and press Enter.
@@ -381,7 +384,15 @@ you with `ask_user` and a box with 2 to 4 options appears:
 
 It works in every mode, *Plan* and *Auto* too, because asking changes nothing.
 
-If the folder has an `AGENTS.md` or `CLAUDE.md`, it is added to the instructions.
+### `AGENTS.md`, `CLAUDE.md` and `/init`
+
+If the folder has an `AGENTS.md` or a `CLAUDE.md` (or both), they are added to the agent's
+instructions. It is the place to tell it what it can't see in the code: how to test, which
+conventions there are.
+
+`/init` asks the agent to explore the project and write its `AGENTS.md` (or improve the one there is).
+You can add notes: `/init tests run with make check`. It switches the chat to agent mode if it was in
+chat.
 
 ## Skills
 

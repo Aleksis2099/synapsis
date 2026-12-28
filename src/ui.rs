@@ -18,7 +18,7 @@ use crate::config::Auth;
 use crate::config::Mode;
 use crate::llm::{Message, Role};
 use crate::markdown::{self, Rendered, spans_w, str_w};
-use crate::session::Session;
+use crate::session::{Fold, Session};
 use crate::agent::AgentMode;
 use crate::theme::*;
 use crate::tools::{self, PreviewKind};
@@ -125,21 +125,30 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let text_w = chat.width.saturating_sub(4).max(4) as usize;
     let rows = app.input.visual_rows(text_w).len() as u16;
-    let ih = rows.clamp(1, 10) + 2;
+    // A question or an approval takes the place of the input, like in Claude Code,
+    // so the chat above stays readable.
+    let asking = app.cur().rt.approval.is_some();
+    let ih = if asking {
+        let max = (chat.height / 2).max(10).min(chat.height.saturating_sub(3));
+        approval_height(app, chat.width).min(max)
+    } else {
+        rows.clamp(1, 10) + 2
+    };
     let [msgs, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(ih)]).areas(chat);
     draw_messages(f, app, msgs);
-    draw_input(f, app, input);
+    if asking {
+        app.l_input = Rect::default();
+        app.l_input_text = Rect::default();
+        draw_approval(f, app, input);
+    } else {
+        draw_input(f, app, input);
+    }
     draw_status(f, app, status);
     app.l_slash = Rect::default();
     app.l_mention = Rect::default();
-    if app.cur().rt.approval.is_none() {
+    if !asking {
         draw_slash_menu(f, app, input, main);
         draw_mention_menu(f, app, input, main);
-    }
-
-    if app.cur().rt.approval.is_some() {
-        draw_approval(f, app, area);
-    } else {
         match app.modal {
             Modal::Picker(_) => draw_picker(f, app, area),
             Modal::Help => draw_help(f, app, area),
@@ -413,8 +422,84 @@ fn tool_call_line(r: &mut Rendered, g: &[Span<'static>], name: &str, args: &str,
     r.push(Line::from(l));
 }
 
-fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: bool) -> Rendered {
+/// The line that folds or unfolds an agent turn.
+fn turn_line(r: &mut Rendered, g: &[Span<'static>], label: &str, turn: usize, width: usize) {
+    let mut l = g.to_vec();
+    let x = spans_w(&l);
+    let label = trunc(label, width.saturating_sub(x));
+    let w = str_w(&label);
+    l.push(Span::styled(label, italic(DIM)));
+    r.push(Line::from(l));
+    r.hit_last(x, w, Hit::ToggleTurn(turn));
+}
+
+/// What a folded turn did, in one line: «▸ Pensamiento y 3 herramientas (bash ×2, read_file)».
+fn turn_label(msgs: &[Message], turns: &[Option<usize>], turn: usize) -> String {
+    let mut names: Vec<(String, usize)> = Vec::new();
+    let mut thought = false;
+    for (m, _) in msgs.iter().zip(turns).filter(|(_, t)| **t == Some(turn)) {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        thought |= !m.reasoning.trim().is_empty();
+        for c in &m.tool_calls {
+            match names.iter_mut().find(|(n, _)| *n == c.name) {
+                Some((_, k)) => *k += 1,
+                None => names.push((c.name.clone(), 1)),
+            }
+        }
+    }
+    let n: usize = names.iter().map(|(_, k)| k).sum();
+    let list = names
+        .iter()
+        .map(|(name, k)| if *k > 1 { format!("{name} ×{k}") } else { name.clone() })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tools = if n == 1 {
+        tr!("1 herramienta ({list})", "1 tool ({list})")
+    } else {
+        tr!("{n} herramientas ({list})", "{n} tools ({list})")
+    };
+    if thought {
+        tr!("▸ Pensamiento y {tools} · clic para ver", "▸ Thinking and {tools} · click to show")
+    } else {
+        tr!("▸ {tools} · clic para ver", "▸ {tools} · click to show")
+    }
+}
+
+/// How message `i` is drawn: agent turns fold once they are done, unless opened.
+fn fold_for(s: &Session, turns: &[Option<usize>], live: Option<usize>, i: usize) -> Fold {
+    let m = &s.messages[i];
+    let Some(turn) = turns[i] else { return Fold::None };
+    if !matches!(m.role, Role::Assistant | Role::Tool) || live == Some(turn) {
+        return Fold::None;
+    }
+    let open = s.rt.open_turns.contains(&turn);
+    if i == turn {
+        if open {
+            return Fold::OpenStart(turn);
+        }
+        let answer = s.messages[i..]
+            .iter()
+            .zip(&turns[i..])
+            .filter(|(m, t)| **t == Some(turn) && m.role == Role::Assistant && m.tool_calls.is_empty())
+            .map(|(m, _)| m.content.clone())
+            .last()
+            .unwrap_or_default();
+        return Fold::Start(turn, turn_label(&s.messages, turns, turn), answer);
+    }
+    match (open, m.role) {
+        (true, _) => Fold::None,
+        (false, Role::Assistant) if m.tool_calls.is_empty() => Fold::Final,
+        _ => Fold::Hidden,
+    }
+}
+
+fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: bool, fold: &Fold) -> Rendered {
     let mut r = Rendered::default();
+    if *fold == Fold::Hidden {
+        return r;
+    }
     match m.role {
         Role::User if m.summary => {
             let g = gutter(CYAN);
@@ -495,14 +580,30 @@ fn render_message(m: &Message, idx: usize, width: usize, expanded: bool, cont: b
             let g = gutter(PURPLE);
             if !cont {
                 let model = m.model.clone().unwrap_or_else(|| t("asistente", "assistant").into());
+                // Folded, the button copies the answer you see, not the hidden work.
+                let copy = match fold {
+                    Fold::Start(_, _, answer) => answer,
+                    _ => &m.content,
+                };
                 header(
                     &mut r,
                     &g,
                     vec![Span::styled("◆ ", fg(PURPLE)), Span::styled(model, bold(PURPLE))],
-                    Some(&m.content),
+                    Some(copy),
                 );
             }
-            if !m.reasoning.trim().is_empty() {
+            match fold {
+                Fold::Start(turn, label, _) => {
+                    turn_line(&mut r, &g, label, *turn, width);
+                    return r;
+                }
+                Fold::OpenStart(turn) => {
+                    let label = t("▾ Trabajo del agente (clic para ocultar)", "▾ Agent's work (click to hide)");
+                    turn_line(&mut r, &g, label, *turn, width);
+                }
+                _ => {}
+            }
+            if !m.reasoning.trim().is_empty() && *fold != Fold::Final {
                 let n = m.reasoning.trim().lines().count();
                 let label = if expanded {
                     t("▾ Pensamiento (clic para ocultar)", "▾ Thinking (click to hide)").to_string()
@@ -785,14 +886,14 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         ));
         r.push(Line::from(l));
     }
+    // The call itself is already drawn with the message that made it.
     if let Some(call) = &st.running {
-        tool_call_line(&mut r, &g, &call.name, &call.arguments, width);
+        let name = &call.name;
         let mut l = g.clone();
-        l.push(Span::styled(tr!("  {spin} ejecutando…", "  {spin} running…"), fg(YELLOW)));
+        l.push(Span::styled(tr!("  {spin} ejecutando {name}…", "  {spin} running {name}…"), fg(YELLOW)));
         r.push(Line::from(l));
     }
     if let Some(p) = &s.rt.approval {
-        tool_call_line(&mut r, &g, &p.call.name, &p.call.arguments, width);
         let mut l = g.clone();
         let waiting = if p.is_question() {
             t("  ⏸ esperando tu respuesta…", "  ⏸ waiting for your answer…")
@@ -918,20 +1019,24 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
     // Render (or reuse) every message.
     {
         let s = &mut app.sessions[idx];
+        let turns = crate::session::turns(&s.messages);
+        // The turn the agent is still working on stays open, to follow what it does.
+        let live = if s.busy() { turns.last().copied().flatten() } else { None };
         for i in 0..s.messages.len() {
             let exp = s.rt.expanded.contains(&i);
-            let fresh = matches!(s.rt.cache.get(&i), Some((w, e, _)) if *w as usize == width && *e == exp);
+            let fold = fold_for(s, &turns, live, i);
+            let fresh = matches!(s.rt.cache.get(&i), Some((w, e, f, _)) if *w as usize == width && *e == exp && *f == fold);
             if !fresh {
                 let cont = s.messages[i].role == Role::Assistant && is_continuation(&s.messages, i);
-                let r = render_message(&s.messages[i], i, width, exp, cont);
-                s.rt.cache.insert(i, (width as u16, exp, r));
+                let r = render_message(&s.messages[i], i, width, exp, cont, &fold);
+                s.rt.cache.insert(i, (width as u16, exp, fold, r));
             }
         }
     }
     let s = &app.sessions[idx];
     let streaming = render_streaming(s, width, spinner);
     let blocks: Vec<&Rendered> = (0..s.messages.len())
-        .map(|i| &s.rt.cache[&i].2)
+        .map(|i| &s.rt.cache[&i].3)
         .chain(streaming.iter())
         .collect();
     let total: usize = blocks.iter().map(|b| b.lines.len()).sum();
@@ -1055,7 +1160,7 @@ pub fn selection_text(app: &App, sel: &Selection) -> String {
     let s = app.cur();
     let streaming = render_streaming(s, width, app.spinner);
     let lines = (0..s.messages.len())
-        .filter_map(|i| s.rt.cache.get(&i).map(|c| &c.2))
+        .filter_map(|i| s.rt.cache.get(&i).map(|c| &c.3))
         .chain(streaming.iter())
         .flat_map(|b| b.lines.iter());
     let ((a, _), (b, _)) = sel.range();
@@ -1446,17 +1551,33 @@ fn buttons(f: &mut Frame, app: &mut App, y: u16, area: Rect, items: &[(&str, rat
     }
 }
 
+/// The question of an `ask_user` call, wrapped to `w` columns.
+fn question_lines(question: &str, w: usize) -> Vec<Line<'static>> {
+    let g = vec![Span::raw(" ")];
+    markdown::wrap(vec![Span::styled(question.to_string(), bold(FG))], w, &g, &g, true)
+}
+
+/// Rows the question or approval box wants at this width (it sits where the input was).
+fn approval_height(app: &App, width: u16) -> u16 {
+    let Some(p) = &app.cur().rt.approval else { return 0 };
+    if p.is_question() {
+        let (question, options) = tools::question(&p.args);
+        let asked = question_lines(&question, width.saturating_sub(4) as usize).len();
+        (asked + options.len() + 6) as u16
+    } else {
+        tools::preview(&p.call.name, &p.args).len() as u16 + 6
+    }
+}
+
 /// A question from the agent (`ask_user`): its options, and a line for your own answer.
 fn draw_question(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(p) = &app.cur().rt.approval else { return };
     let (question, options) = tools::question(&p.args);
     let (sel, typed) = (p.sel, p.typed.clone());
-    let width = (area.width * 7 / 10).clamp(50, 100);
-    let w = width.saturating_sub(4) as usize;
-    let g = vec![Span::raw(" ")];
-    let asked = markdown::wrap(vec![Span::styled(question, bold(FG))], w, &g, &g, true);
-    let rect = centered(area, width, asked.len() as u16 + options.len() as u16 + 6);
-    app.hits.push((area, Hit::ModalBody));
+    let rect = area;
+    let w = rect.width.saturating_sub(4) as usize;
+    let asked = question_lines(&question, w);
+    app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
     let hint = t(
         " número: elegir · escribe tu respuesta · Enter enviar · Esc cerrar ",
@@ -1529,9 +1650,8 @@ fn draw_approval(f: &mut Frame, app: &mut App, area: Rect) {
         "write_file" => t("escribir un archivo", "write a file"),
         _ => t("usar una herramienta", "use a tool"),
     };
-    let want_h = preview.len() as u16 + 7;
-    let rect = centered(area, (area.width * 8 / 10).clamp(50, 110), want_h.clamp(9, area.height * 8 / 10));
-    app.hits.push((area, Hit::ModalBody));
+    let rect = area;
+    app.hits.push((rect, Hit::ModalBody));
     f.render_widget(Clear, rect);
     let block = modal_block(t("⚠ Aprobación requerida", "⚠ Approval needed"), ORANGE);
     let inner = block.inner(rect);

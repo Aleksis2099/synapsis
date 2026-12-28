@@ -1,5 +1,19 @@
 # Cambios
 
+## 0.15.0 — 2026-12-28
+
+- Las preguntas del agente y los permisos (permitir o denegar un comando o una edición) salen abajo,
+  en el lugar de la barra de escribir, como en Claude Code, y no flotando en medio: el chat se sigue
+  viendo, y se puede desplazar mientras decides.
+- Cuando el agente termina, su pensamiento y los comandos que ejecutó quedan plegados en una línea
+  (`▸ Pensamiento y 5 herramientas (bash ×5) · clic para ver`), para leer la respuesta sin estorbos.
+  Un clic los abre y otro los pliega. Mientras trabaja se ven abiertos, para seguir lo que hace.
+  El botón «copiar» copia la respuesta que ves.
+- `/init` le pide al agente que explore el proyecto y escriba su `AGENTS.md`, o que mejore el que ya
+  hay. Acepta notas (`/init los tests se corren con make check`) y pasa el chat a modo agente.
+- El agente lee el `AGENTS.md` y el `CLAUDE.md` si el proyecto tiene los dos; antes, solo el primero.
+- Mientras una herramienta trabaja ya no se repite su línea: dice «ejecutando bash…».
+
 ## 0.14.0 — 2026-12-26
 
 - El agente puede preguntarte con opciones: cuando hay una decisión que solo tú puedes tomar, aparece

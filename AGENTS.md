@@ -28,8 +28,8 @@ step. The public repository is `Aleksis2099/synapsis`.
 ```
 src/
   main.rs      arguments, terminal setup, syn --help, --language
-  app.rs       state, keyboard, mouse, slash commands (COMMANDS), most tests
-  ui.rs        drawing and click areas (Hit)
+  app.rs       state, keyboard, mouse, slash commands (COMMANDS, /init), most tests
+  ui.rs        drawing and click areas (Hit); finished agent turns fold into one line
   markdown.rs  markdown → styled, wrapped lines (code blocks, tables)
   agent.rs     agent loop, permissions, system prompt, /compact, chat titles
   tools.rs     agent tools (list_dir, glob, grep, read_file, edit_file, write_file, bash/powershell,

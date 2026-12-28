@@ -140,7 +140,7 @@ fn s<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn resolve(cwd: &Path, p: &str) -> PathBuf {
+pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = p.trim();
     if p.is_empty() || p == "." {
         return cwd.to_path_buf();
@@ -307,6 +307,10 @@ fn write_file(args: &Value, cwd: &Path) -> Result<String, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let existed = path.exists();
+    // Keep Windows line endings when the file had them.
+    let crlf = existed && std::fs::read_to_string(&path).is_ok_and(|t| t.contains("\r\n")) && !content.contains('\r');
+    let content = if crlf { content.replace('\n', "\r\n") } else { content.to_string() };
+    let content = content.as_str();
     std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(crate::tr!(
         "{} {} ({} líneas, {} bytes)",
@@ -327,8 +331,22 @@ fn edit_file(args: &Value, cwd: &Path) -> Result<String, String> {
     if old.is_empty() {
         return Err("`old_string` is empty; use write_file to create files".into());
     }
+    // Models write `\n`; files from Windows have `\r\n`.
+    let (old, new) = if !text.contains(old) && text.contains("\r\n") && !old.contains('\r') {
+        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
+    } else {
+        (old.to_string(), new.to_string())
+    };
+    let (old, new) = (old.as_str(), new.as_str());
     let count = text.matches(old).count();
     if count == 0 {
+        // The same lines with different spaces at their ends: fine if there is only one place.
+        if let Some((a, b)) = loose_match(&text, old) {
+            let new = if old.ends_with('\n') { new.strip_suffix('\n').map(|n| n.strip_suffix('\r').unwrap_or(n)).unwrap_or(new) } else { new };
+            let updated = format!("{}{new}{}", &text[..a], &text[b..]);
+            std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+            return Ok(crate::tr!("Editado {} (1 reemplazo)", "Edited {} (1 replacement)", path.display()));
+        }
         return Err(format!(
             "`old_string` not found in {}. Read the file again and copy the text exactly.",
             path.display()
@@ -343,6 +361,29 @@ fn edit_file(args: &Value, cwd: &Path) -> Result<String, String> {
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
     std::fs::write(&path, updated).map_err(|e| e.to_string())?;
     Ok(crate::tr!("Editado {} ({} reemplazo(s))", "Edited {} ({} replacement(s))", path.display(), if all { count } else { 1 }))
+}
+
+/// Where `old` is in `text` if lines may differ in trailing spaces: the byte range from the
+/// start of the first line to the end of the last one (without its line ending). Only when
+/// there is exactly one such place.
+fn loose_match(text: &str, old: &str) -> Option<(usize, usize)> {
+    let want: Vec<&str> = old.lines().map(str::trim_end).collect();
+    if want.is_empty() || want.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        lines.push((at, l.trim_end_matches(['\n', '\r'])));
+        at += l.len();
+    }
+    let found: Vec<usize> = (0..lines.len().saturating_sub(want.len() - 1))
+        .filter(|&i| want.iter().enumerate().all(|(k, w)| lines[i + k].1.trim_end() == *w))
+        .collect();
+    let [i] = found[..] else { return None };
+    let (start, _) = lines[i];
+    let (last_at, last) = lines[i + want.len() - 1];
+    Some((start, last_at + last.len()))
 }
 
 fn list_dir(args: &Value, cwd: &Path) -> Result<String, String> {
@@ -482,5 +523,39 @@ async fn bash(args: &Value, cwd: &Path) -> Result<String, String> {
             text.push_str(&format!("[exit code: {code}]"));
             if out.status.success() { Ok(text) } else { Err(text) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tolerant_edits() {
+        let dir = std::env::temp_dir().join(format!("synapsis-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        let edit = |old: &str, new: &str| edit_file(&json!({"path": "a.txt", "old_string": old, "new_string": new}), &dir);
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        // A file from Windows (\r\n) edited with \n.
+        std::fs::write(&file, "uno\r\ndos\r\ntres\r\n").unwrap();
+        edit("uno\ndos\n", "UNO\nDOS\n").unwrap();
+        assert_eq!(read(), "UNO\r\nDOS\r\ntres\r\n");
+        // write_file keeps its line endings.
+        write_file(&json!({"path": "a.txt", "content": "x\ny\n"}), &dir).unwrap();
+        assert_eq!(read(), "x\r\ny\r\n");
+
+        // Spaces at the end of lines don't matter, when the place is unique.
+        std::fs::write(&file, "fn a() {  \n    1\t\n}\nfn b() {}\n").unwrap();
+        edit("fn a() {\n    1\n}\n", "fn a() {\n    2\n}\n").unwrap();
+        assert_eq!(read(), "fn a() {\n    2\n}\nfn b() {}\n");
+        // Two such places, or none: the usual error.
+        std::fs::write(&file, "x \ny\nx\t\ny\n").unwrap();
+        assert!(edit("x\ny", "z").unwrap_err().contains("not found"));
+        assert!(edit("nada", "z").unwrap_err().contains("not found"));
+        assert_eq!(read(), "x \ny\nx\t\ny\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

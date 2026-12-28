@@ -139,6 +139,12 @@ pub struct Runtime {
     pub expanded: HashSet<usize>,
     /// Agent turns (by their first message) opened by the user; the rest stay folded.
     pub open_turns: HashSet<usize>,
+    /// Files the agent changed, by run, as they were before: what /undo brings back.
+    pub undo: Vec<(u64, Vec<(PathBuf, Option<Vec<u8>>)>)>,
+    /// Files brought back by /undo, told to the model with the next message.
+    pub undone: Vec<String>,
+    /// A message waiting for the automatic summary of a full chat.
+    pub after_compact: Option<Message>,
     pub cache: HashMap<usize, (u16, bool, Fold, Rendered)>,
     pub unread: bool,
 }
@@ -156,6 +162,9 @@ impl Default for Runtime {
             follow: true,
             expanded: HashSet::new(),
             open_turns: HashSet::new(),
+            undo: Vec::new(),
+            undone: Vec::new(),
+            after_compact: None,
             cache: HashMap::new(),
             unread: false,
         }

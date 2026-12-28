@@ -216,7 +216,7 @@ In the model list (`Ctrl+P`) you can type `provider/model` to use a model that i
 | Ctrl+Q | Quit |
 
 Typing `/` opens a menu with every command and your skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Language
 
@@ -240,8 +240,12 @@ It is kept for next time. The model answers in the language you write in, whatev
 - **`/compact`** asks the model for a summary and, from then on, sends it only that summary and what
   follows. What came before stays on screen. A summary loses details: if you need something exact,
   repeat it.
+- Past **90%**, synapsis makes that summary by itself before sending your next message, so a long
+  task doesn't break halfway.
+- If the API fails for a moment (rate limit, server error, no connection) before answering, synapsis
+  waits and tries again up to 3 times (2, 5 and 15 s).
 - **`/retry`** deletes the last answer and asks for it again. You can switch models first with
-  `Ctrl+P`. In agent mode, what already changed in your files is not undone.
+  `Ctrl+P`. In agent mode, what already changed in your files is not undone (for that, `/undo`).
 
 ## Chat names
 
@@ -372,6 +376,9 @@ agent can do in that chat:
 - The change applies right away, even while the agent works. Then `Tab` skips *Auto*, so it isn't
   turned on by accident; use `Ctrl+O` if you want it.
 - The mode is not saved: when synapsis opens again, every chat starts in *Ask*.
+- **`/undo`** puts the files the agent edited or created in its last turn back as they were; repeat
+  it to go further back. It needs no git. It covers only `edit_file` and `write_file`: what it does
+  with commands (`bash`) is not undone, and it is forgotten when synapsis closes.
 
 ### The agent's questions
 

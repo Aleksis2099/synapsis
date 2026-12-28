@@ -67,6 +67,9 @@ pub struct Message {
     pub skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_body: Option<String>,
+    /// Files the user brought back with /undo before this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undone: Vec<String>,
     /// Sent with `/web`: web tools were offered for this request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web: bool,
@@ -102,6 +105,7 @@ impl Message {
             exit_code: None,
             skill: None,
             skill_body: None,
+            undone: Vec::new(),
             web: false,
             plan: None,
             files: Vec::new(),
@@ -320,8 +324,14 @@ pub fn prepare_history(msgs: &[Message]) -> Vec<Message> {
                 "[Summary of the conversation so far; the earlier messages are no longer visible to you]\n{}",
                 m.content
             ))),
-            Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() || m.plan.is_some() => {
+            Role::User if m.skill_body.is_some() || m.web || m.files_body.is_some() || m.plan.is_some() || !m.undone.is_empty() => {
                 let mut text = String::new();
+                if !m.undone.is_empty() {
+                    text.push_str(&format!(
+                        "[The user undid your file changes in: {}. Those files are back as they were before.]\n\n",
+                        m.undone.join(", ")
+                    ));
+                }
                 if let Some(on) = m.plan {
                     text.push_str(if on { crate::agent::PLAN_ON } else { crate::agent::PLAN_OFF });
                     text.push_str("\n\n");

@@ -112,6 +112,7 @@ const COMMANDS: &[(&str, &str, &str, &str, SlashKind)] = &[
     ("language", "[es|en]", "Cambiar el idioma (español o inglés)", "Change the language (Spanish or English)", SlashKind::Command),
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", "Change the working folder", SlashKind::CommandArg),
     ("init", "[notas]", "Darle al agente el contexto del proyecto (lee o crea el AGENTS.md)", "Give the agent the project's context (reads or creates AGENTS.md)", SlashKind::Command),
+    ("undo", "", "Deshacer los cambios del agente en su último turno", "Undo the agent's changes in its last turn", SlashKind::Command),
     ("skills", "", "Ver las skills instaladas", "See the installed skills", SlashKind::Command),
     ("clear", "", "Vaciar este chat", "Empty this chat", SlashKind::Command),
     ("help", "", "Atajos y ayuda", "Shortcuts and help", SlashKind::Command),
@@ -1222,11 +1223,26 @@ impl App {
             msg.skill = Some(name);
             msg.skill_body = Some(body);
         }
+        let full = self.nearly_full();
         let s = self.cur_mut();
-        s.push(msg);
-        s.save();
+        msg.undone = std::mem::take(&mut s.rt.undone);
+        if full {
+            // Summarize first, then send: the message would not fit.
+            s.push(Message::notice(t("El chat está casi lleno: resumiendo antes de seguir…", "The chat is nearly full: summarizing before going on…"), false));
+            s.rt.after_compact = Some(msg);
+        } else {
+            s.push(msg);
+            s.save();
+        }
         self.bring_to_front();
-        self.start_run(self.current, false);
+        self.start_run(self.current, full);
+    }
+
+    /// The chat uses 90% or more of what the model can read.
+    fn nearly_full(&self) -> bool {
+        let s = self.cur();
+        let window = self.context_window(&s.provider, &s.model).unwrap_or(0);
+        window > 0 && s.context * 10 >= window * 9 && live(&s.messages).iter().any(|m| m.role == Role::Assistant)
     }
 
     fn bring_to_front(&mut self) {
@@ -1372,6 +1388,7 @@ impl App {
             "/theme" | "/tema" => self.modal = Modal::Theme,
             "/language" | "/idioma" | "/lang" => self.set_language(arg),
             "/skills" => self.list_skills(),
+            "/undo" | "/deshacer" => self.undo(),
             "/model" | "/models" => self.open_picker(),
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
             "/chat" => self.set_mode(Mode::Chat),
@@ -1415,6 +1432,45 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// Bring back the files the agent changed in its last turn with changes.
+    fn undo(&mut self) {
+        if self.cur().busy() {
+            return self.set_status(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"), true);
+        }
+        let Some((_, files)) = self.cur_mut().rt.undo.pop() else {
+            return self.set_status(t("No hay cambios del agente que deshacer", "There are no changes by the agent to undo"), false);
+        };
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for (path, before) in files.into_iter().rev() {
+            let res = match before {
+                Some(bytes) => std::fs::write(&path, bytes),
+                None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+            };
+            let name = path.strip_prefix(&self.cwd).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            match res {
+                Ok(()) => done.push(name),
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
+        }
+        done.reverse();
+        let s = self.cur_mut();
+        if !done.is_empty() {
+            let list = done.join(", ");
+            s.push(Message::notice(
+                tr!(
+                    "↶ Deshecho: {list}. Lo que el agente hizo con comandos (bash) no se deshace.",
+                    "↶ Undone: {list}. What the agent did with commands (bash) is not undone."
+                ),
+                false,
+            ));
+            s.rt.undone.extend(done);
+        }
+        if !failed.is_empty() {
+            s.push(Message::notice(tr!("No se pudo deshacer: {}", "Could not undo: {}", failed.join(" · ")), true));
+        }
+        s.save();
     }
 
     fn list_skills(&mut self) {
@@ -1745,6 +1801,10 @@ impl App {
         let s = &mut self.sessions[idx];
         let Some(task) = s.rt.task.take() else { return };
         task.abort();
+        // Stopped while summarizing: the waiting message stays in the chat (/retry sends it).
+        if let Some(m) = s.rt.after_compact.take() {
+            s.push(m);
+        }
         s.rt.approval = None;
         if let Some(st) = s.rt.stream.as_ref()
             && let Some(cmd) = st.shell.clone()
@@ -1930,6 +1990,19 @@ impl App {
                     }
                 }
             }
+            RunEvent::Backup(path, before) => match s.rt.undo.last_mut() {
+                Some((r, files)) if *r == run => {
+                    if !files.iter().any(|(p, _)| *p == path) {
+                        files.push((path, before));
+                    }
+                }
+                _ => {
+                    s.rt.undo.push((run, vec![(path, before)]));
+                    if s.rt.undo.len() > 20 {
+                        s.rt.undo.remove(0);
+                    }
+                }
+            },
             RunEvent::Notice(text, err) => {
                 s.push(Message::notice(text, err));
                 s.save();
@@ -1938,6 +2011,13 @@ impl App {
                 s.rt.task = None;
                 s.rt.stream = None;
                 s.rt.approval = None;
+                // The summary is done (or failed): now the message that was waiting.
+                if let Some(m) = s.rt.after_compact.take() {
+                    s.push(m);
+                    s.save();
+                    self.start_run(idx, false);
+                    return;
+                }
                 s.save();
                 // After the first answer the model names the chat.
                 let first = s.messages.iter().filter(|m| m.role == Role::User && !m.summary).count() == 1;
@@ -3392,6 +3472,78 @@ mod tests {
         let json = serde_json::to_string(app.cur()).unwrap();
         assert!(serde_json::from_str::<Session>(&json).unwrap().messages[at].summary);
         assert!(!serde_json::to_string(&Message::user("x")).unwrap().contains("summary"));
+    }
+
+    #[tokio::test]
+    async fn retries_and_auto_compact() {
+        use crate::llm::prepare_history;
+        let (url, seen) = fake_model(&["!ocupado", "Hola.", "Resumen: saludos.", "Sigo."]).await;
+        let mut app = app_with_chats(&[]);
+        app.cfg.auto_title = false;
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        let texts = |app: &App| app.cur().messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>();
+
+        // A server error before anything arrives: it waits and tries again.
+        app.input.set_text("hola");
+        app.send();
+        wait_answer(&mut app).await;
+        let t = texts(&app);
+        assert!(t[1].starts_with("Reintentando en 2 s (HTTP 500)") && t[2] == "Hola.", "{t:?}");
+
+        // Nearly full: it summarizes first, then sends the message.
+        app.cur_mut().context = 30_000;
+        app.input.set_text("más");
+        app.send();
+        wait_answer(&mut app).await;
+        let t = texts(&app);
+        assert!(t[3].contains("casi lleno") && app.cur().messages[4].summary, "{t:?}");
+        assert_eq!(&t[5..], ["más", "Sigo."]);
+        let last = seen.lock().unwrap()[3]["messages"].to_string();
+        assert!(last.contains("Resumen: saludos.") && last.contains("más") && !last.contains("Hola."), "{last}");
+        assert!(prepare_history(&app.cur().messages).iter().all(|m| !m.content.contains("casi lleno")));
+    }
+
+    #[tokio::test]
+    async fn undo_agent_changes() {
+        use crate::llm::prepare_history;
+        let dir = std::env::temp_dir().join(format!("synapsis-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app_with_chats(&[]);
+        app.cwd = dir.clone();
+        let (a, new) = (dir.join("a.txt"), dir.join("nuevo.txt"));
+        std::fs::write(&a, "viejo").unwrap();
+        // What the agent sends before it edits a file, and what it writes.
+        let id = app.cur().id.clone();
+        app.cur_mut().rt.run = 7;
+        app.cur_mut().rt.task = Some(tokio::spawn(std::future::pending::<()>()));
+        for (path, before) in [(&a, Some(b"viejo".to_vec())), (&new, None), (&a, Some(b"intermedio".to_vec()))] {
+            app.on_app_event(AppEvent::Run { session: id.clone(), run: 7, ev: RunEvent::Backup(path.clone(), before) });
+        }
+        std::fs::write(&a, "nuevo").unwrap();
+        std::fs::write(&new, "x").unwrap();
+        app.slash_command("/undo");
+        assert!(a.exists() && app.status_text().is_some_and(|(t, _)| t.contains("Espera")), "not while it works");
+        app.cur_mut().rt.task.take().unwrap().abort();
+
+        app.slash_command("/undo");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "viejo");
+        assert!(!new.exists());
+        let notice = app.cur().messages.last().unwrap().content.clone();
+        assert!(notice.starts_with("↶ Deshecho: a.txt, nuevo.txt."), "{notice}");
+        app.slash_command("/deshacer");
+        assert!(app.status_text().is_some_and(|(t, _)| t.contains("No hay cambios")));
+
+        // The model hears about it with the next message.
+        app.input.set_text("sigue");
+        app.send();
+        let m = app.cur().messages.iter().rev().find(|m| m.role == Role::User).unwrap().clone();
+        app.stop(app.current);
+        assert_eq!(m.undone, ["a.txt", "nuevo.txt"]);
+        let sent = prepare_history(&app.cur().messages);
+        assert!(sent.iter().any(|m| m.content.starts_with("[The user undid your file changes in: a.txt, nuevo.txt.")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

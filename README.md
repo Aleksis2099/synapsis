@@ -217,7 +217,7 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Idioma
 
@@ -241,8 +241,12 @@ de synapsis.
   en `config.toml` para ver también el porcentaje.
 - **`/compact`** pide al modelo un resumen y, desde ahí, solo le envía ese resumen y lo que sigue. Lo
   anterior se queda en pantalla. Un resumen pierde detalles: si necesitas algo exacto, repítelo.
+- Si el chat pasa del **90%**, synapsis hace ese resumen solo antes de enviar tu siguiente mensaje,
+  para que no se rompa a mitad de una tarea larga.
+- Si la API falla un momento (límite de uso, error del servidor, sin conexión) antes de responder,
+  synapsis espera y lo vuelve a intentar hasta 3 veces (2, 5 y 15 s).
 - **`/retry`** borra la última respuesta y la pide de nuevo. Puedes cambiar antes de modelo con
-  `Ctrl+P`. En modo agente, lo que ya cambió en tus archivos no se deshace.
+  `Ctrl+P`. En modo agente, lo que ya cambió en tus archivos no se deshace (para eso, `/undo`).
 
 ## Nombres de los chats
 
@@ -374,6 +378,9 @@ elige cuánto puede hacer el agente en ese chat:
 - El cambio se aplica al momento, aunque el agente esté trabajando. En ese caso `Tab` se salta
   *Auto*, para no activarlo de paso; usa `Ctrl+O` si lo quieres.
 - El modo no se guarda: al reabrir synapsis todos los chats empiezan en *Preguntar*.
+- **`/undo`** (o `/deshacer`) deja los archivos que el agente editó o creó en su último turno como
+  estaban antes; repítelo para ir más atrás. No necesita git. Solo cubre `edit_file` y `write_file`:
+  lo que haga con comandos (`bash`) no se deshace, y se olvida al cerrar synapsis.
 
 ### Preguntas del agente
 

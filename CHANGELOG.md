@@ -1,5 +1,19 @@
 # Cambios
 
+## 0.16.0 — 2026-12-28
+
+Para usar el agente en proyectos reales con más tranquilidad:
+
+- **`/undo`** (o `/deshacer`): deja los archivos que el agente editó o creó en su último turno como
+  estaban antes, sin necesitar git; repítelo para ir más atrás. El agente se entera con tu siguiente
+  mensaje. No deshace lo que hizo con comandos.
+- **Reintentos:** si la API falla un momento antes de responder (límite de uso 429, error 5xx, sin
+  conexión), synapsis espera 2, 5 y 15 s y lo vuelve a intentar, en vez de cortar la tarea.
+- **Compactar automático:** si el chat pasa del 90% de lo que le cabe al modelo, se resume solo antes
+  de enviar tu siguiente mensaje.
+- **Ediciones más robustas:** `edit_file` funciona con archivos de Windows (saltos de línea CRLF) y
+  aunque el modelo se equivoque en los espacios al final de las líneas; `write_file` mantiene los CRLF.
+
 ## 0.15.1 — 2026-12-28
 
 - `/init` ahora sirve para darle al agente el contexto del proyecto: si ya hay un `AGENTS.md` o un

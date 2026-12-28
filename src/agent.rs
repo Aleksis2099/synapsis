@@ -132,6 +132,8 @@ pub enum RunEvent {
     Notice(String, bool),
     ShellDone(Message),
     Summary(Message, Usage),
+    /// A file as it was before the agent edited or wrote it (None: it did not exist), for /undo.
+    Backup(PathBuf, Option<Vec<u8>>),
     Finished,
 }
 
@@ -219,6 +221,35 @@ pub fn system_prompt(mode: Mode, cfg: &Config, cwd: &std::path::Path) -> Option<
             Some(p)
         }
     }
+}
+
+/// Keep the file as it is now, so /undo can bring it back. Big or unreadable files are skipped.
+fn backup(ctx: &RunCtx, args: &Value) {
+    let path = tools::resolve(&ctx.cwd, args.get("path").and_then(Value::as_str).unwrap_or_default());
+    let before = match std::fs::metadata(&path) {
+        Err(_) => None,
+        Ok(m) if m.is_file() && m.len() <= 5_000_000 => match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => return,
+        },
+        Ok(_) => return,
+    };
+    ctx.send(RunEvent::Backup(path, before));
+}
+
+/// Waits before trying a failed request again.
+const RETRY_WAITS: [u64; 3] = [2, 5, 15];
+
+/// Why a failed request is worth trying again: busy or failing servers, or no connection.
+fn retryable(e: &anyhow::Error) -> Option<String> {
+    let text = format!("{e:#}");
+    for code in ["429", "500", "502", "503", "504", "529"] {
+        if text.starts_with(&format!("HTTP {code}")) {
+            return Some(format!("HTTP {code}"));
+        }
+    }
+    let net = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()));
+    net.then(|| crate::lang::t("sin conexión", "no connection").to_string())
 }
 
 pub async fn run(mut ctx: RunCtx) {
@@ -319,7 +350,10 @@ async fn run_inner(ctx: &mut RunCtx) -> anyhow::Result<()> {
         };
         let tx = ctx.tx.clone();
         let (session, run) = (ctx.session.clone(), ctx.run);
+        let got = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let got_any = got.clone();
         let on = move |ev: StreamEvent| {
+            got_any.store(true, std::sync::atomic::Ordering::Relaxed);
             let ev = match ev {
                 StreamEvent::Text(t) => RunEvent::Delta(t),
                 StreamEvent::Reasoning(t) => RunEvent::Reasoning(t),
@@ -327,7 +361,22 @@ async fn run_inner(ctx: &mut RunCtx) -> anyhow::Result<()> {
             };
             let _ = tx.send(AppEvent::Run { session: session.clone(), run, ev });
         };
-        let done = ctx.client.stream(&req, &on).await?;
+        // A short outage should not end a long task: try again, unless something already arrived.
+        let mut tries = 0;
+        let done = loop {
+            match ctx.client.stream(&req, &on).await {
+                Ok(done) => break done,
+                Err(e) => {
+                    let why = retryable(&e).filter(|_| tries < RETRY_WAITS.len() && !got.load(std::sync::atomic::Ordering::Relaxed));
+                    let Some(why) = why else { return Err(e) };
+                    let secs = RETRY_WAITS[tries];
+                    tries += 1;
+                    ctx.send(RunEvent::Notice(crate::tr!("Reintentando en {secs} s ({why})…", "Retrying in {secs} s ({why})…"), false));
+                    let wait = if cfg!(test) { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(secs) };
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        };
         let calls = done.message.tool_calls.clone();
         let stop = done.stop_reason.clone();
         ctx.messages.push(done.message.clone());
@@ -423,6 +472,9 @@ async fn run_tool(
         }
     }
     ctx.send(RunEvent::ToolRunning(call.clone()));
+    if matches!(call.name.as_str(), "edit_file" | "write_file") {
+        backup(ctx, &args);
+    }
     if crate::web::is_web_tool(&call.name)
         && let Some(cfg) = &ctx.web
     {

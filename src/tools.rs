@@ -129,7 +129,7 @@ pub const EXPLORE: &str = "explore";
 pub const READ_TOOLS: [&str; 4] = ["list_dir", "glob", "grep", "read_file"];
 
 /// The tasks of a `todo` call, and whether each is done.
-fn todo_items(args: &Value) -> Vec<(String, bool)> {
+pub fn todo_items(args: &Value) -> Vec<(String, bool)> {
     args.get("items")
         .and_then(Value::as_array)
         .map(|a| {

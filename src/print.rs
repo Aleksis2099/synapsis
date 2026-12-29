@@ -64,6 +64,7 @@ async fn run_with(
         perms: Arc::new(Mutex::new(Perms { mode, ..Default::default() })),
         web: None,
         explore: agent::explorer(&cfg),
+        queue: Default::default(),
         tx,
     };
     tokio::spawn(agent::run(ctx));

@@ -1,6 +1,6 @@
 //! Application state and event handling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{self, AgentMode, AppEvent, Approval, RunCtx, RunEvent};
+use crate::agent::{self, AgentMode, AppEvent, Approval, RunEvent};
 use crate::clipboard;
 use crate::lang::t;
 use crate::tr;
@@ -74,6 +74,8 @@ pub enum Hit {
     SlashItem(usize),
     MentionItem(usize),
     OpenImage(String),
+    /// The ✕ of the tasks panel.
+    CloseTodo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +115,8 @@ const COMMANDS: &[(&str, &str, &str, &str, SlashKind)] = &[
     ("cd", "<carpeta>", "Cambiar la carpeta de trabajo", "Change the working folder", SlashKind::CommandArg),
     ("init", "[notas]", "Darle al agente el contexto del proyecto (lee o crea el AGENTS.md)", "Give the agent the project's context (reads or creates AGENTS.md)", SlashKind::Command),
     ("undo", "", "Deshacer los cambios del agente en su último turno", "Undo the agent's changes in its last turn", SlashKind::Command),
+    ("btw", "<pregunta>", "Pregunta de paso: no queda en el chat ni interrumpe al agente", "Side question: it stays out of the chat and doesn't interrupt the agent", SlashKind::CommandArg),
+    ("export", "[archivo.md]", "Guardar este chat completo como Markdown", "Save this whole chat as Markdown", SlashKind::Command),
     ("skills", "", "Ver las skills instaladas", "See the installed skills", SlashKind::Command),
     ("clear", "", "Vaciar este chat", "Empty this chat", SlashKind::Command),
     ("help", "", "Atajos y ayuda", "Shortcuts and help", SlashKind::Command),
@@ -161,6 +165,15 @@ pub enum Modal {
     Resume(Picker),
     /// `App::theme` is the one being previewed; the saved one is in `State`.
     Theme,
+    /// A `/btw` side question and its answer (None while it comes). Not part of the chat.
+    Btw(Btw),
+}
+
+pub struct Btw {
+    pub ask: u64,
+    pub question: String,
+    pub answer: Option<Result<String, String>>,
+    pub scroll: u16,
 }
 
 /// What the name dialog changes. Chats go by id.
@@ -282,6 +295,16 @@ pub struct App {
     pub status: Option<(String, Instant, bool)>,
     pub spinner: usize,
     pub quit: bool,
+    /// Id of the chat whose draft the input holds now.
+    input_owner: String,
+    /// The draft changed and is not on disk yet (saved a moment later, not on every key).
+    draft_dirty: Option<Instant>,
+    /// Last look at the chats run by a background synapsis.
+    bg_check: Instant,
+    /// Last look for stop requests from other windows.
+    stop_check: Instant,
+    /// Number of the last `/btw` question; older answers are ignored.
+    btw_asks: u64,
     next_run: u64,
     /// sudo password, in memory only, forgotten after 5 minutes without use.
     sudo_cache: Option<(String, Instant)>,
@@ -377,6 +400,11 @@ impl App {
             status: None,
             spinner: 0,
             quit: false,
+            input_owner: String::new(),
+            draft_dirty: None,
+            bg_check: Instant::now(),
+            stop_check: Instant::now(),
+            btw_asks: 0,
             next_run: 1,
             sudo_cache: None,
             skills: skills::discover_in(&skills::skills_dir()),
@@ -406,6 +434,10 @@ impl App {
             }
         }
         app.sessions[0].cwd = app.cwd.to_string_lossy().into();
+        app.input_owner = app.sessions[0].id.clone();
+        for s in &mut app.sessions {
+            s.rt.background = Session::has_background_mark(&s.id) && Session::in_background(&s.id);
+        }
         app.sync_group_colors();
         app.fetch_models();
         if opts.resume {
@@ -424,6 +456,171 @@ impl App {
 
     pub fn any_busy(&self) -> bool {
         self.sessions.iter().any(|s| s.busy())
+    }
+
+    /// Something changes on its own and needs the timer: an answer, a selection being
+    /// dragged, a status message to hide, or a draft to save. Otherwise the app sleeps
+    /// until a key, the mouse or the network wakes it.
+    pub fn needs_tick(&self) -> bool {
+        self.animating() || self.selection.is_some_and(|s| s.dragging) || self.status.is_some() || self.draft_dirty.is_some()
+    }
+
+    /// A spinner is on screen: something is being waited for.
+    pub fn animating(&self) -> bool {
+        let checking = match &self.modal {
+            Modal::Connect(c) => c.step == connect::Step::Testing,
+            Modal::Sudo(p) => p.checking,
+            Modal::Btw(b) => b.answer.is_none(),
+            _ => false,
+        };
+        self.any_busy() || checking
+    }
+
+    /// Each chat has its own input: when the current chat changed, the input goes back to
+    /// its owner and the new chat's draft comes in. Otherwise the draft is kept up to date.
+    fn sync_draft(&mut self) {
+        let text = self.input.text();
+        let text = if text.trim().is_empty() { String::new() } else { text };
+        let id = self.cur().id.clone();
+        if id != self.input_owner {
+            let owner = std::mem::replace(&mut self.input_owner, id);
+            if let Some(o) = self.sessions.iter_mut().find(|s| s.id == owner)
+                && (o.draft != text || o.draft_images != self.pending_images)
+            {
+                o.draft = text;
+                o.draft_images = std::mem::take(&mut self.pending_images);
+                o.save();
+            }
+            let s = self.cur();
+            let (draft, imgs) = (s.draft.clone(), s.draft_images.clone());
+            self.input.clear();
+            if !draft.is_empty() {
+                self.input.set_text(&draft);
+            }
+            self.pending_images = imgs;
+            self.slash_dismissed = None;
+            self.mention_dismissed = None;
+        } else {
+            let imgs = self.pending_images.clone();
+            let s = self.cur_mut();
+            if s.draft != text || s.draft_images != imgs {
+                s.draft = text;
+                s.draft_images = imgs;
+                self.draft_dirty.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    /// Writes the current chat's draft a second after the last change.
+    fn save_draft_later(&mut self) {
+        if self.draft_dirty.is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.draft_dirty = None;
+            self.cur().save();
+        }
+    }
+
+    /// Esc pressed in another window on a chat whose agent runs here: stop it.
+    fn check_stop_requests(&mut self) {
+        if self.stop_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.stop_check = Instant::now();
+        for i in 0..self.sessions.len() {
+            if self.sessions[i].rt.task.is_some() && Session::take_stop(&self.sessions[i].id) {
+                self.stop(i);
+            }
+        }
+    }
+
+    /// Chats run by another synapsis: show what it saved, and notice when it ends.
+    fn check_background(&mut self) -> bool {
+        if self.bg_check.elapsed() < Duration::from_secs(2) || !self.sessions.iter().any(|s| s.rt.background) {
+            return false;
+        }
+        self.bg_check = Instant::now();
+        let mut changed = false;
+        for i in 0..self.sessions.len() {
+            let s = &self.sessions[i];
+            if !s.rt.background {
+                continue;
+            }
+            let id = s.id.clone();
+            let mtime = std::fs::metadata(Session::file(&id)).and_then(|m| m.modified()).ok();
+            let alive = Session::in_background(&id);
+            if (mtime != s.rt.bg_mtime || !alive)
+                && let Some(new) = Session::load(&id)
+            {
+                let s = &mut self.sessions[i];
+                (s.messages, s.usage, s.context, s.updated_at) = (new.messages, new.usage, new.context, new.updated_at);
+                if !s.renamed {
+                    s.title = new.title;
+                }
+                s.rt.cache.clear();
+                s.rt.bg_mtime = mtime;
+                changed = true;
+            }
+            if !alive {
+                let s = &mut self.sessions[i];
+                s.rt.background = false;
+                s.rt.unread = i != self.current;
+                let t = s.display_title();
+                self.set_status(tr!("«{t}» terminó", "“{t}” finished"), false);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// On quit. Returns (agents left in the background, agents stopped).
+    fn shutdown(&mut self) -> (usize, usize) {
+        // What the agents already sent is kept before handing them off.
+        while let Ok(ev) = self.rx.try_recv() {
+            self.on_app_event(ev);
+        }
+        self.sync_draft();
+        let counts = self.hand_off();
+        // Only the chats still working here are written: saving every chat would put this
+        // window's copies over what other windows wrote meanwhile.
+        for i in 0..self.sessions.len() {
+            if self.sessions[i].rt.task.is_some() {
+                self.stop(i);
+            }
+        }
+        counts
+    }
+
+    /// On quit: agents in Auto mode go on in a background synapsis; the rest stop.
+    /// Returns (agents handed off, agents stopped).
+    fn hand_off(&mut self) -> (usize, usize) {
+        let mut ids = Vec::new();
+        let mut stopped = 0;
+        for s in &mut self.sessions {
+            if s.rt.task.is_none() {
+                continue;
+            }
+            if !s.can_hand_off() || !crate::background::prepare(s) {
+                stopped += 1;
+                continue;
+            }
+            if let Some(t) = s.rt.task.take() {
+                t.abort();
+            }
+            s.save();
+            ids.push(s.id.clone());
+        }
+        if ids.is_empty() {
+            return (0, stopped);
+        }
+        match crate::background::spawn(&ids) {
+            Ok(pid) => {
+                for s in self.sessions.iter_mut().filter(|s| ids.contains(&s.id)) {
+                    Session::mark_background(&s.id, pid);
+                    s.rt.background = true;
+                }
+                (ids.len(), stopped)
+            }
+            Err(_) => (0, stopped + ids.len()),
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, error: bool) {
@@ -708,6 +905,7 @@ impl App {
         self.selection = None;
         if idx < self.sessions.len() {
             self.current = idx;
+            self.refresh_chat(idx);
             let s = self.cur_mut();
             s.rt.unread = false;
             s.rt.follow = true;
@@ -918,6 +1116,9 @@ impl App {
     fn delete_session(&mut self, idx: usize) {
         if idx >= self.sessions.len() {
             return;
+        }
+        if self.sessions[idx].rt.background {
+            return self.set_status(t("Ese chat está trabajando en otra ventana o en segundo plano: bórralo cuando termine", "That chat is working in another window or in the background: delete it when it finishes"), true);
         }
         let mut s = self.sessions.remove(idx);
         if let Some(t) = s.rt.task.take() {
@@ -1161,8 +1362,7 @@ impl App {
             }
         }
         if self.cur().busy() {
-            self.set_status(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"), true);
-            return;
+            return self.queue_message(text, content, web, skill);
         }
         if let Some(cmd) = text.strip_prefix('!') {
             let cmd = cmd.trim().to_string();
@@ -1226,6 +1426,9 @@ impl App {
         let full = self.nearly_full();
         let s = self.cur_mut();
         msg.undone = std::mem::take(&mut s.rt.undone);
+        // Sent: it is no longer a draft.
+        s.draft.clear();
+        s.draft_images.clear();
         if full {
             // Summarize first, then send: the message would not fit.
             s.push(Message::notice(t("El chat está casi lleno: resumiendo antes de seguir…", "The chat is nearly full: summarizing before going on…"), false));
@@ -1236,6 +1439,48 @@ impl App {
         }
         self.bring_to_front();
         self.start_run(self.current, full);
+    }
+
+    /// A message written while the agent works: it waits in the chat and the agent reads
+    /// it before its next step, without stopping what it does.
+    fn queue_message(&mut self, text: String, content: String, web: bool, skill: Option<(String, String)>) {
+        let s = self.cur();
+        let reason = if s.rt.background {
+            Some(t("Este chat está trabajando en otra ventana o en segundo plano: escríbele cuando termine (Esc lo detiene)", "This chat is working in another window or in the background: write to it when it finishes (Esc stops it)"))
+        } else if s.mode != Mode::Agent || s.rt.compacting || s.rt.stream.as_ref().is_some_and(|st| st.shell.is_some()) {
+            Some(t("Espera a que termine la respuesta (Esc para detener)", "Wait for the answer to finish (Esc to stop)"))
+        } else if text.starts_with('!') || web || skill.is_some() {
+            Some(t("Mientras el agente trabaja solo se pueden poner en cola mensajes normales", "While the agent works only plain messages can be queued"))
+        } else {
+            None
+        };
+        if let Some(r) = reason {
+            return self.set_status(r, true);
+        }
+        let mut msg = Message::user(content.clone());
+        msg.images = std::mem::take(&mut self.pending_images)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| content.contains(&images::placeholder(i + 1)))
+            .map(|(_, p)| p)
+            .collect();
+        let tags = mentions::find(&content, &self.cwd);
+        if !tags.is_empty() {
+            let (body, w) = mentions::build_context(&tags, &self.cwd);
+            if !w.is_empty() {
+                self.set_status(w.join(" · "), true);
+            }
+            msg.files_body = Some(body);
+            msg.files = tags;
+        }
+        self.input.push_history(text);
+        self.input.clear();
+        let s = self.cur_mut();
+        s.draft.clear();
+        s.draft_images.clear();
+        s.rt.queue.lock().unwrap().push(msg);
+        s.rt.follow = true;
+        self.set_status(t("En cola: el agente lo leerá en su siguiente paso", "Queued: the agent will read it at its next step"), false);
     }
 
     /// The chat uses 90% or more of what the model can read.
@@ -1389,6 +1634,8 @@ impl App {
             "/language" | "/idioma" | "/lang" => self.set_language(arg),
             "/skills" => self.list_skills(),
             "/undo" | "/deshacer" => self.undo(),
+            "/export" | "/exportar" => self.export(arg),
+            "/btw" => self.btw(arg),
             "/model" | "/models" => self.open_picker(),
             "/connect" | "/conectar" => self.open_connect(Some(arg)),
             "/chat" => self.set_mode(Mode::Chat),
@@ -1432,6 +1679,72 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// `/btw <pregunta>`: asks the model apart, with the chat as context. The question and
+    /// its answer are shown in a box and never added to the chat, so the agent goes on.
+    fn btw(&mut self, question: &str) {
+        let question = question.trim().to_string();
+        if question.is_empty() {
+            self.input.set_text("/btw ");
+            return self.set_status(t("Escribe tu pregunta después de /btw", "Write your question after /btw"), false);
+        }
+        if !self.model_ready() {
+            return;
+        }
+        self.btw_asks += 1;
+        let ask = self.btw_asks;
+        let s = self.cur();
+        let Some(client) = self.clients.get(&s.provider).cloned() else { return };
+        // What the agent has said so far, the part being written too.
+        let mut messages = s.messages.clone();
+        if let Some(st) = s.rt.stream.as_ref().filter(|st| !st.text.trim().is_empty()) {
+            messages.push(Message::new(Role::Assistant, st.text.clone()));
+        }
+        let (model, tx, q) = (s.model.clone(), self.tx.clone(), question.clone());
+        tokio::spawn(async move {
+            let result = agent::btw(client, model, messages, q).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::Btw { ask, result });
+        });
+        self.input.push_history(format!("/btw {question}"));
+        self.modal = Modal::Btw(Btw { ask, question, answer: None, scroll: 0 });
+    }
+
+    /// `/export [archivo]`: the whole chat as Markdown, in the working folder by default.
+    fn export(&mut self, arg: &str) {
+        let s = self.cur();
+        if s.messages.is_empty() {
+            return self.set_status(t("Este chat está vacío: no hay nada que exportar", "This chat is empty: there is nothing to export"), false);
+        }
+        let path = if arg.trim().is_empty() {
+            let slug: String = s
+                .display_title()
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c.to_lowercase().next().unwrap_or(c) } else { '-' })
+                .collect::<String>()
+                .split('-')
+                .filter(|w| !w.is_empty())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("-");
+            let base = if slug.is_empty() { "chat".to_string() } else { format!("chat-{slug}") };
+            // Never overwrite an earlier export without being asked to.
+            (1..)
+                .map(|n| self.cwd.join(if n == 1 { format!("{base}.md") } else { format!("{base}-{n}.md") }))
+                .find(|p| !p.exists())
+                .unwrap_or_default()
+        } else {
+            let mut p = crate::tools::resolve(&self.cwd, arg.trim());
+            if p.extension().is_none() {
+                p.set_extension("md");
+            }
+            p
+        };
+        let text = s.to_markdown();
+        match std::fs::write(&path, text) {
+            Ok(()) => self.set_status(tr!("Chat exportado a {}", "Chat exported to {}", path.display()), false),
+            Err(e) => self.set_status(tr!("No se pudo exportar a {}: {e}", "Could not export to {}: {e}", path.display()), true),
+        }
     }
 
     /// Bring back the files the agent changed in its last turn with changes.
@@ -1776,41 +2089,33 @@ impl App {
         let git = s.rt.git.as_ref().and_then(|(_, g)| g.clone());
         let s = &self.sessions[idx];
         let Some(client) = self.clients.get(&s.provider).cloned() else { return };
-        let ctx = RunCtx {
-            session: s.id.clone(),
-            run,
-            client,
-            model: s.model.clone(),
-            mode: s.mode,
-            system: agent::system_prompt(s.mode, &self.cfg, &self.cwd).map(|p| match (&git, s.mode) {
-                (Some(g), Mode::Agent) => format!("{p}\n\n{g}"),
-                _ => p,
-            }),
-            messages: s.messages.clone(),
-            cwd: self.cwd.clone(),
-            max_steps: self.cfg.max_agent_steps,
-            perms: s.rt.perms.clone(),
-            web: {
-                // Offered for a `/web` message; kept once used so later turns stay valid.
-                let last_web = s.messages.iter().rev().find(|m| m.role == Role::User).is_some_and(|m| m.web);
-                let used = live(&s.messages).iter().any(|m| m.tool_calls.iter().any(|c| crate::web::is_web_tool(&c.name)));
-                (last_web || used).then(|| self.cfg.web.clone())
-            },
-            explore: agent::explorer(&self.cfg),
-            tx: self.tx.clone(),
-        };
+        let ctx = agent::ctx_for(s, &self.cfg, client, self.cwd.clone(), run, git, self.tx.clone());
         let s = &mut self.sessions[idx];
         s.cwd = ctx.cwd.to_string_lossy().into();
         s.rt.run = run;
         s.rt.stream = Some(Streaming::default());
         s.rt.follow = true;
+        s.rt.compacting = compact;
         s.rt.task = Some(if compact { tokio::spawn(agent::compact(ctx)) } else { tokio::spawn(agent::run(ctx)) });
+        // Other windows leave this chat alone (read-only) while its agent runs here.
+        Session::mark_background(&s.id, std::process::id());
     }
 
     fn stop(&mut self, idx: usize) {
+        if self.sessions[idx].rt.background {
+            // The synapsis that runs it (another window, or the background one) stops it.
+            Session::request_stop(&self.sessions[idx].id);
+            return self.set_status(t("Deteniendo el agente…", "Stopping the agent…"), false);
+        }
         let s = &mut self.sessions[idx];
         let Some(task) = s.rt.task.take() else { return };
         task.abort();
+        Session::unmark_background(&s.id);
+        // Queued messages the agent never read stay in the chat, for /retry or to answer.
+        let left = std::mem::take(&mut *s.rt.queue.lock().unwrap());
+        for m in left {
+            s.push(m);
+        }
         // Stopped while summarizing: the waiting message stays in the chat (/retry sends it).
         if let Some(m) = s.rt.after_compact.take() {
             s.push(m);
@@ -1912,6 +2217,13 @@ impl App {
             }
             AppEvent::Run { session, run, ev } => self.on_run_event(&session, run, ev),
             AppEvent::Title { session, suggest, result } => self.title_result(&session, suggest, result),
+            AppEvent::Btw { ask, result } => {
+                if let Modal::Btw(b) = &mut self.modal
+                    && b.ask == ask
+                {
+                    b.answer = Some(result);
+                }
+            }
             AppEvent::ConnectTest { attempt, result } => self.connect_test_result(attempt, result),
             AppEvent::SudoProbe { session, command, needs_password } => {
                 self.status = None;
@@ -2019,8 +2331,27 @@ impl App {
                 s.push(Message::notice(text, err));
                 s.save();
             }
+            RunEvent::Queued(msgs) => {
+                for m in msgs {
+                    s.push(m);
+                }
+                s.save();
+            }
             RunEvent::Finished => {
                 s.rt.task = None;
+                Session::unmark_background(&s.id);
+                // Queued after its last step: it answers them now, as a new turn.
+                let left = std::mem::take(&mut *s.rt.queue.lock().unwrap());
+                if !left.is_empty() && s.mode == Mode::Agent && s.rt.after_compact.is_none() {
+                    s.rt.stream = None;
+                    s.rt.approval = None;
+                    for m in left {
+                        s.push(m);
+                    }
+                    s.save();
+                    self.start_run(idx, false);
+                    return;
+                }
                 s.rt.stream = None;
                 s.rt.approval = None;
                 // The summary is done (or failed): now the message that was waiting.
@@ -2058,6 +2389,54 @@ impl App {
     // ── input events ────────────────────────────────────────────────────────
 
     fn on_event(&mut self, ev: Event) {
+        // Another window may have written this chat: use what is on disk, not an old copy.
+        if matches!(ev, Event::FocusGained) {
+            self.refresh_all();
+        } else {
+            self.refresh_chat(self.current);
+        }
+        self.on_event_inner(ev);
+        self.sync_draft();
+    }
+
+    /// Reads a chat again if another synapsis wrote it, and notices when another one
+    /// starts running its agent (then it is read-only here, see `check_background`).
+    fn refresh_chat(&mut self, i: usize) {
+        let Some(s) = self.sessions.get_mut(i) else { return };
+        if s.rt.task.is_some() || s.rt.background {
+            return; // this window writes it, or it is already followed
+        }
+        if Session::has_background_mark(&s.id) && Session::in_background(&s.id) {
+            s.rt.background = true;
+            s.rt.bg_mtime = None;
+            self.bg_check = Instant::now() - Duration::from_secs(5);
+            self.check_background();
+        } else if s.changed_on_disk() {
+            s.reload();
+        }
+    }
+
+    /// When the terminal comes back into focus: every chat as it is on disk, with the ones
+    /// other windows created or deleted meanwhile.
+    fn refresh_all(&mut self) {
+        for i in 0..self.sessions.len() {
+            self.refresh_chat(i);
+        }
+        // Deleted in another window (not the open one, nor one working here).
+        let current = self.cur().id.clone();
+        self.sessions.retain(|s| {
+            s.id == current || s.rt.task.is_some() || s.rt.disk_mtime.get().is_none() || Session::mtime(&s.id).is_some()
+        });
+        // Created in another window.
+        let known: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        for new in Session::load_all().into_iter().filter(|s| !known.contains(&s.id)) {
+            let at = self.sessions.iter().position(|s| !s.is_blank() && s.updated_at < new.updated_at).unwrap_or(self.sessions.len());
+            self.sessions.insert(at, new);
+        }
+        self.current = self.sessions.iter().position(|s| s.id == current).unwrap_or(0);
+    }
+
+    fn on_event_inner(&mut self, ev: Event) {
         match ev {
             Event::Key(k) => self.on_key(k),
             Event::Mouse(m) => self.on_mouse(m),
@@ -2209,6 +2588,22 @@ impl App {
             }
             Modal::Help => {
                 self.modal = Modal::None;
+                return;
+            }
+            Modal::Btw(b) => {
+                match k.code {
+                    KeyCode::Up => b.scroll = b.scroll.saturating_sub(1),
+                    KeyCode::Down => b.scroll = b.scroll.saturating_add(1),
+                    KeyCode::PageUp => b.scroll = b.scroll.saturating_sub(10),
+                    KeyCode::PageDown => b.scroll = b.scroll.saturating_add(10),
+                    KeyCode::Char('y') if ctrl => {
+                        if let Some(Ok(a)) = &b.answer {
+                            let a = a.clone();
+                            self.copy(&a);
+                        }
+                    }
+                    _ => self.modal = Modal::None,
+                }
                 return;
             }
             Modal::ConfirmDelete(i) => {
@@ -2541,6 +2936,10 @@ impl App {
             self.resume_move(delta.signum());
             return;
         }
+        if let Modal::Btw(b) = &mut self.modal {
+            b.scroll = (b.scroll as i32 + delta).max(0) as u16;
+            return;
+        }
         if let Modal::Theme = self.modal {
             self.theme = (self.theme as i32 + delta.signum()).clamp(0, THEMES.len() as i32 - 1) as usize;
             return;
@@ -2642,6 +3041,10 @@ impl App {
             }
             Hit::DeleteSession(i) => self.modal = Modal::ConfirmDelete(i),
             Hit::ToggleSidebar => self.toggle_sidebar(),
+            Hit::CloseTodo => {
+                let lists = self.cur().todo_list().map(|(_, n)| n);
+                self.cur_mut().rt.todo_closed = lists;
+            }
             Hit::SetMode(m) => self.set_mode(m),
             Hit::OpenPicker => self.open_picker(),
             Hit::PickEntry(i) => self.pick(i),
@@ -2727,9 +3130,11 @@ impl App {
     }
 }
 
-pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
+/// Runs the app. Returns (agents left working in the background, agents stopped).
+pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<(usize, usize)> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(90));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut status_shown = false;
     let mut dirty = true;
     let mut cursor_theme = 0;
@@ -2755,8 +3160,15 @@ pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                 }
                 dirty = true;
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if app.needs_tick() => {
+                app.save_draft_later();
                 if app.any_busy() {
+                    app.check_stop_requests();
+                }
+                if app.check_background() {
+                    dirty = true;
+                }
+                if app.animating() {
                     app.spinner = app.spinner.wrapping_add(1);
                     dirty = true;
                 }
@@ -2769,19 +3181,16 @@ pub async fn run(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
                     status_shown = shown;
                     dirty = true;
                 }
+                if !shown {
+                    app.status = None;
+                }
             }
         }
         if app.quit {
             break;
         }
     }
-    for s in &mut app.sessions {
-        if let Some(t) = s.rt.task.take() {
-            t.abort();
-        }
-        s.save();
-    }
-    Ok(())
+    Ok(app.shutdown())
 }
 
 /// The full path of a folder, without `..` or links. On Windows without the
@@ -2832,6 +3241,118 @@ pub(crate) mod tests {
             }
         }
         panic!("{needle:?} not on screen:\n{screen}");
+    }
+
+    #[tokio::test]
+    async fn each_chat_has_its_own_draft() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false };
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
+        app.sessions.truncate(1);
+        app.cur_mut().push(Message::user("chat A"));
+        app.sessions.push(Session::new("ollama", "m", Mode::Chat));
+        app.sessions[1].push(Message::user("chat B"));
+        let (a, b) = (app.sessions[0].id.clone(), app.sessions[1].id.clone());
+
+        typ(&mut app, "para A");
+        app.select(1);
+        app.sync_draft();
+        assert!(app.input.is_empty(), "B starts with an empty input");
+        typ(&mut app, "para B");
+        app.select(0);
+        app.sync_draft();
+        assert_eq!(app.input.text(), "para A");
+        let chat = |app: &App, id: &str| app.sessions.iter().find(|s| s.id == id).unwrap().draft.clone();
+        assert_eq!(chat(&app, &b), "para B", "kept in its chat");
+        assert_eq!(chat(&app, &a), "para A");
+        // It is saved with the chat, so a close loses nothing.
+        let json = serde_json::to_string(&app.sessions[0]).unwrap();
+        assert!(json.contains("\"draft\":\"para A\""), "{json}");
+        // The other chat shows that it has a draft.
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        assert!(draw(&mut term, &mut app).contains("borrador"));
+    }
+
+    #[tokio::test]
+    async fn export_a_chat_as_markdown() {
+        let dir = std::env::temp_dir().join(format!("syn-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "m".into())), resume: false };
+        let mut app = App::new(cfg, dir.clone(), opts);
+        app.sessions.truncate(1);
+        assert!(app.slash_command("/export"));
+        assert!(app.status_text().unwrap().0.contains("vacío"), "an empty chat is not exported");
+
+        let s = app.cur_mut();
+        s.rename("Pan casero");
+        s.push(Message::user("¿Cómo hago pan?"));
+        let mut a = Message::new(Role::Assistant, "Con harina, agua y sal.");
+        a.tool_calls = vec![ToolCall { id: "1".into(), name: "read_file".into(), arguments: r#"{"path":"receta.md"}"#.into() }];
+        s.push(a.clone());
+        s.push(Message::tool_result(&a.tool_calls[0], "uso ``` en el texto", false));
+        assert!(app.slash_command("/export"));
+        let text = std::fs::read_to_string(dir.join("chat-pan-casero.md")).unwrap();
+        assert!(text.starts_with("# Pan casero\n"), "{text}");
+        assert!(text.contains("## Tú\n\n¿Cómo hago pan?") && text.contains("Con harina, agua y sal."), "{text}");
+        assert!(text.contains("**⚙ read_file** receta.md") && text.contains("````text\nuso ``` en el texto\n````"), "{text}");
+        // A second export doesn't overwrite the first; a name can be given.
+        assert!(app.slash_command("/export"));
+        assert!(dir.join("chat-pan-casero-2.md").is_file());
+        assert!(app.slash_command("/export notas/pan"));
+        assert!(app.status_text().unwrap().1, "the folder does not exist: an error is shown");
+        assert!(app.slash_command("/export pan"));
+        assert!(dir.join("pan.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tasks_panel() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "m".into())), resume: false };
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
+        app.sessions.truncate(1);
+        let todo = |items: &str| {
+            let mut a = Message::new(Role::Assistant, "");
+            a.tool_calls = vec![ToolCall { id: "t".into(), name: crate::tools::TODO.into(), arguments: items.into() }];
+            a
+        };
+        app.cur_mut().push(Message::user("haz algo"));
+        app.cur_mut().push(todo(r#"{"items":[{"task":"Leer el código","done":true},{"task":"Cambiar main.rs","done":false},{"task":"Probar","done":false}]}"#));
+        let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Tareas 1/3") && screen.contains("▸ Cambiar main.rs") && screen.contains("☐ Probar"), "{screen}");
+        // Done tasks are crossed out.
+        let (x, y) = find_on_screen(&screen, "Leer el código");
+        assert!(term.backend().buffer()[(x, y)].modifier.contains(ratatui::style::Modifier::CROSSED_OUT));
+        // Too narrow: no panel (the list stays in the chat).
+        let mut small = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        assert!(!draw(&mut small, &mut app).contains("Tareas 1/3"));
+        // ✕ closes it until the agent writes a new list.
+        draw(&mut term, &mut app);
+        click(&mut app, |h| matches!(h, Hit::CloseTodo));
+        assert!(!draw(&mut term, &mut app).contains("Tareas"));
+        app.cur_mut().push(todo(r#"{"items":[{"task":"Leer el código","done":true},{"task":"Cambiar main.rs","done":true},{"task":"Probar","done":false}]}"#));
+        assert!(draw(&mut term, &mut app).contains("Tareas 2/3"));
+    }
+
+    #[tokio::test]
+    async fn only_auto_agents_go_to_the_background() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let opts = StartOptions { mode: Some(Mode::Agent), model: Some(("ollama".into(), "m".into())), resume: false };
+        let mut app = App::new(cfg, std::env::temp_dir(), opts);
+        app.sessions.truncate(1);
+        app.cur_mut().push(Message::user("haz algo"));
+        app.cur_mut().rt.task = Some(tokio::spawn(std::future::pending::<()>()));
+        assert!(!app.cur().can_hand_off(), "Ask mode would wait for approvals forever");
+        app.cur().set_agent_mode(AgentMode::Auto);
+        assert!(app.cur().can_hand_off());
+        app.cur_mut().rt.stream = Some(Streaming { shell: Some("ls".into()), ..Default::default() });
+        assert!(!app.cur().can_hand_off(), "a !command is not an agent");
+        // Idle: the app has nothing to wake up for.
+        app.cur_mut().rt.task = None;
+        app.status = None;
+        assert!(!app.needs_tick());
     }
 
     #[tokio::test]
@@ -3518,6 +4039,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn queue_a_message_while_the_agent_works() {
+        let (url, seen) = fake_model(&["Primero esto.", "Vale, también lo otro."]).await;
+        let mut app = app_with_chats(&[]);
+        app.cfg.auto_title = false;
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        app.set_mode(Mode::Agent);
+        app.input.set_text("haz algo");
+        app.send();
+        assert!(app.cur().busy());
+        // Its answer arrives; the turn is not over yet.
+        while app.cur().messages.len() < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+        // While it works, a message waits in the queue instead of being refused.
+        app.input.set_text("y luego lo otro");
+        app.send();
+        assert!(app.input.is_empty() && app.status_text().unwrap().0.contains("En cola"));
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        assert!(draw(&mut term, &mut app).contains("en cola: y luego lo otro"));
+        // Its answer had no tools, so the queued message starts a new turn right after.
+        wait_answer(&mut app).await;
+        let t: Vec<String> = app.cur().messages.iter().map(|m| m.content.clone()).collect();
+        assert_eq!(t, ["haz algo", "Primero esto.", "y luego lo otro", "Vale, también lo otro."]);
+        let last = seen.lock().unwrap()[1]["messages"].to_string();
+        assert!(last.contains("y luego lo otro"), "{last}");
+        // In chat mode it still waits.
+        app.set_mode(Mode::Chat);
+        app.cur_mut().rt.task = Some(tokio::spawn(std::future::pending::<()>()));
+        app.input.set_text("otra");
+        app.send();
+        assert!(app.status_text().unwrap().1 && app.input.text() == "otra");
+    }
+
+    #[tokio::test]
+    async fn btw_side_question() {
+        let (url, seen) = fake_model(&["Es **Rust**."]).await;
+        let mut app = app_with_chats(&[]);
+        let mut p = app.cfg.provider("ollama").unwrap().clone();
+        (p.kind, p.base_url) = (crate::config::ProviderKind::Openai, url);
+        app.clients.insert("ollama".into(), Client::new(p));
+        app.cur_mut().push(Message::user("hablemos del proyecto synapsis"));
+        app.cur_mut().push(Message::new(Role::Assistant, "Claro."));
+        app.input.set_text("/btw ¿en qué lenguaje está?");
+        app.send();
+        // Other events (the list of models) may come first.
+        while let Modal::Btw(Btw { answer: None, .. }) = app.modal {
+            let ev = tokio::time::timeout(Duration::from_secs(10), app.rx.recv()).await.unwrap().unwrap();
+            app.on_app_event(ev);
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let screen = draw(&mut term, &mut app);
+        assert!(screen.contains("Pregunta de paso") && screen.contains("¿en qué lenguaje está?") && screen.contains("Es Rust."), "{screen}");
+        // The chat goes with it as context, but nothing of it stays in the chat.
+        let sent = seen.lock().unwrap()[0]["messages"].to_string();
+        assert!(sent.contains("hablemos del proyecto synapsis") && sent.contains("Side question"), "{sent}");
+        assert_eq!(app.cur().messages.len(), 2);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
     async fn undo_agent_changes() {
         use crate::llm::prepare_history;
         let dir = std::env::temp_dir().join(format!("synapsis-undo-{}", std::process::id()));
@@ -3797,6 +4382,57 @@ pub(crate) mod tests {
         let mut wait = ask(&mut app);
         key(&mut app, KeyCode::Esc);
         assert_eq!(wait.try_recv().unwrap(), Approval::Deny);
+    }
+
+    #[tokio::test]
+    async fn windows_stay_in_sync() {
+        use crate::session::use_test_dir;
+        let dir = std::env::temp_dir().join(format!("synapsis-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use_test_dir(&dir);
+        let cfg: Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
+        let open = || App::new(cfg.clone(), dir.clone(), StartOptions { mode: Some(Mode::Chat), model: Some(("ollama".into(), "m".into())), resume: false });
+        // Window A writes a chat; window B opens with it.
+        let mut a = open();
+        a.cur_mut().push(Message::user("hola"));
+        a.cur().save();
+        let id = a.cur().id.clone();
+        let mut b = open();
+        let at = b.sessions.iter().position(|s| s.id == id).unwrap();
+        b.select(at);
+        // A goes on; B, with its old copy, reads the new one before it does anything.
+        a.cur_mut().push(Message::new(Role::Assistant, "¿qué tal?"));
+        a.cur().save();
+        key(&mut b, KeyCode::End);
+        assert_eq!(b.cur().messages.len(), 2);
+        // Closing B doesn't put its copies over what A wrote meanwhile.
+        a.cur_mut().push(Message::user("tercero"));
+        a.cur().save();
+        b.shutdown();
+        assert_eq!(Session::load(&id).unwrap().messages.len(), 3, "the last message is kept");
+
+        // Coming back to a window: chats made or deleted in another one.
+        let mut b = open();
+        let mut other = Session::new("ollama", "m", Mode::Chat);
+        other.push(Message::user("nuevo"));
+        other.save();
+        b.on_event(Event::FocusGained);
+        assert!(b.sessions.iter().any(|s| s.id == other.id));
+        std::fs::remove_file(dir.join(format!("{}.json", other.id))).unwrap();
+        b.on_event(Event::FocusGained);
+        assert!(!b.sessions.iter().any(|s| s.id == other.id));
+
+        // Esc on a chat whose agent runs in another synapsis asks that one to stop it.
+        a.cur_mut().rt.task = Some(tokio::spawn(std::future::pending::<()>()));
+        let at = b.sessions.iter().position(|s| s.id == id).unwrap();
+        b.sessions[at].rt.background = true;
+        b.stop(at);
+        assert!(dir.join(format!("{id}.stop")).exists());
+        a.stop_check = Instant::now() - Duration::from_secs(2);
+        a.check_stop_requests();
+        assert!(a.cur().rt.task.is_none() && !dir.join(format!("{id}.stop")).exists());
+        assert!(a.cur().messages.last().unwrap().content.contains("Detenido"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

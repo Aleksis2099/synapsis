@@ -216,7 +216,7 @@ In the model list (`Ctrl+P`) you can type `provider/model` to use a model that i
 | Ctrl+Q | Quit |
 
 Typing `/` opens a menu with every command and your skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/export`, `/btw`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Language
 
@@ -246,6 +246,27 @@ It is kept for next time. The model answers in the language you write in, whatev
   waits and tries again up to 3 times (2, 5 and 15 s).
 - **`/retry`** deletes the last answer and asks for it again. You can switch models first with
   `Ctrl+P`. In agent mode, what already changed in your files is not undone (for that, `/undo`).
+
+## Drafts and export
+
+- **Each chat has its own input.** If you write something in a chat and switch to another, the text
+  (and pasted images) stays in the first one: you can write messages for several chats at once. In the
+  list, chats with something unsent say `✎ draft`.
+- Drafts are saved on disk with the chat, so they are not lost if synapsis closes.
+- **`/export`** saves the whole chat as Markdown in the working folder (`chat-chat-name.md`; it never
+  overwrites an earlier one). `/export notes/chat.md` chooses the file. It includes your messages, the
+  answers, the reasoning (folded), the tools the agent used and what they returned.
+
+## Several windows
+
+You can have synapsis open in several terminals at once: they all use the same chats.
+
+- Before using a chat, each window checks whether another one changed it and reads the new version.
+  Back in a window, chats another one created show up and the ones it deleted go away.
+- On quit, a window saves only the chats that were working in it, so it never puts an old copy over
+  what you wrote in another one.
+- While an agent works in one window, in the others that chat says `working`, updates by itself and
+  can't be written in until it finishes. **Esc** stops it from any of them.
 
 ## Chat names
 
@@ -376,16 +397,52 @@ agent can do in that chat:
 - The change applies right away, even while the agent works. Then `Tab` skips *Auto*, so it isn't
   turned on by accident; use `Ctrl+O` if you want it.
 - The mode is not saved: when synapsis opens again, every chat starts in *Ask*.
+- **Queued messages:** while the agent works you can keep writing. Enter queues your message (you see
+  it as `⏳ queued: …`) and the agent reads it at its next step, without stopping what it does: useful
+  to correct it or add something halfway through a task. If it finishes first, it answers your message
+  right after. Esc stops it, and queued messages stay in the chat.
+- **`/btw <question>`** is a side question: the model answers in a separate box using what is in the
+  chat, but neither the question nor the answer stays in the chat, and the agent goes on without
+  noticing. Useful for "which file was it changing?" or "what does that error mean?". It works in chat
+  mode too.
 - **`/undo`** puts the files the agent edited or created in its last turn back as they were; repeat
   it to go further back. It needs no git. It covers only `edit_file` and `write_file`: what it does
   with commands (`bash`) is not undone, and it is forgotten when synapsis closes.
 
 ### Task list and git
 
-- In tasks of 3 or more steps, the agent keeps a **task list** (`todo`) that you see in the chat:
-  `☑ done`, `☐ pending`. That way it doesn't get lost in long tasks.
+- In tasks of 3 or more steps, the agent keeps a **task list** (`todo`). It shows in a **panel on the
+  right** that updates as it works: done tasks are crossed out (`☑`), the next one highlighted (`▸`)
+  and pending ones have `☐`. The `✕` closes it until the agent writes a new list. If the window is
+  narrow, the list shows inside the chat.
 - If the folder is a git repository, at the start of the chat the agent gets the branch and a short
   `git status`. It is taken once per chat, so the model can reuse its cache.
+
+### Working on after closing
+
+If you close synapsis (`Ctrl+Q`, `/quit`) while an agent in **Auto** mode is working, it doesn't
+stop: synapsis gives you the terminal back with a message like this one, and the agent goes on in the
+background.
+
+```
+◆ synapsis keeps working with 2 agents in the background.
+  It will close completely when they finish. To see how they are doing:
+
+    syn --resume
+```
+
+- Another synapsis without a screen (`syn --background`) continues those chats from where they were
+  saved and **closes by itself** when the last one ends. While it waits for the model it uses no CPU.
+- It goes on even if you close the terminal window.
+- **Only chats in Auto mode go on.** Those that ask for permission or ask questions stop on quit: in
+  the background nobody could answer them and they would never end. If an agent in Auto asks something
+  with `ask_user`, the question stays unanswered and it decides.
+- If a command was halfway when you closed, it is cut short: the agent knows and runs it again if
+  needed.
+- If you open synapsis again meanwhile, those chats say `working` and update by themselves; you can't
+  write in them until they finish, but **Esc stops them**. To use nothing, synapsis only wakes up
+  when there is something to show.
+- What the agent changes in the background is not in `/undo`.
 
 ### The `explore` subagent
 

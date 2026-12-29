@@ -1,5 +1,31 @@
 # Cambios
 
+## 0.19.0 — 2026-12-29
+
+- **Los agentes siguen trabajando al cerrar:** si cierras synapsis mientras un agente en modo Auto
+  trabaja, te devuelve la terminal con un mensaje que dice cuántos siguen en segundo plano y cómo
+  verlos (`syn --resume`). Lo continúa otro synapsis sin pantalla que se cierra solo al terminar el
+  último, aunque cierres la ventana. Solo los chats en modo Auto: los que piden permiso o preguntan
+  se detienen, porque nadie podría responderles y no terminarían nunca.
+- **Panel de tareas:** la lista de tareas del agente se ve en un panel a la derecha, que se va
+  tachando a medida que avanza.
+- **Un borrador por chat:** cada chat tiene su propia barra de escribir. Lo que escribes en uno no
+  pasa a otro al cambiar, así que puedes redactar varios mensajes a la vez. Los borradores se guardan
+  en disco, por si synapsis se cierra sin querer.
+- **`/export`:** guarda un chat completo como Markdown (`.md`).
+- **Mensajes en cola:** mientras el agente trabaja puedes escribirle; tu mensaje espera en cola y el
+  agente lo lee en su siguiente paso, sin detenerse. Sirve para corregirlo a mitad de una tarea.
+- **`/btw`:** una pregunta de paso sobre el chat. Se responde en un cuadro aparte, no queda en el chat
+  y no interrumpe al agente.
+- **Menos consumo en reposo:** synapsis ya no se despierta cada 90 ms; sin nada que hacer, duerme
+  hasta que pulses una tecla o llegue una respuesta.
+- **Varias ventanas a la vez, sincronizadas:** antes de usar un chat, cada ventana lee lo que otra
+  haya escrito, y al cerrar solo guarda los chats que trabajaban en ella. Antes, cerrar una ventana con
+  una copia vieja de un chat borraba lo último que habías hablado en otra. Mientras un agente trabaja
+  en una ventana, en las demás ese chat se ve `trabajando` y se actualiza solo.
+- **Esc detiene un agente desde cualquier ventana**, también el que siguió en segundo plano.
+- Si al cerrar un comando estaba a medias, el agente sabe que se cortó y lo repite si hace falta.
+
 ## 0.18.0 — 2026-12-28
 
 - **Subagente `explore`:** para buscar en proyectos grandes, el agente manda a un explorador que solo

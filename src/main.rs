@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod background;
 mod clipboard;
 mod config;
 mod connect;
@@ -24,13 +25,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 
 use crate::app::{App, StartOptions};
 use crate::config::{Config, Mode};
+use crate::lang::t;
 
 const HELP_ES: &str = "synapsis (syn) — chat y agentes de IA en la terminal
 
@@ -80,10 +82,12 @@ struct Args {
     config: Option<PathBuf>,
     print: Option<String>,
     auto: bool,
+    /// `--background <ids>`: chats to continue without a screen (started by synapsis on quit).
+    background: Option<Vec<String>>,
 }
 
 fn parse_args() -> Result<Option<Args>> {
-    let mut args = Args { opts: StartOptions { mode: None, model: None, resume: false }, dir: None, config: None, print: None, auto: false };
+    let mut args = Args { opts: StartOptions { mode: None, model: None, resume: false }, dir: None, config: None, print: None, auto: false, background: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -120,6 +124,9 @@ fn parse_args() -> Result<Option<Args>> {
                 args.print = Some(it.next().with_context(|| lang::t("falta la petición de -p", "-p needs a request"))?);
             }
             "--auto" => args.auto = true,
+            "--background" => {
+                args.background = Some(it.by_ref().collect());
+            }
             "-C" | "--dir" => args.dir = Some(it.next().with_context(|| lang::t("falta la carpeta", "the folder is missing"))?.into()),
             "-c" | "--config" => args.config = Some(it.next().with_context(|| lang::t("falta el archivo", "the file is missing"))?.into()),
             other => bail!("{}\n\n{}", tr!("opción desconocida: {other}", "unknown option: {other}"), help()),
@@ -133,7 +140,7 @@ fn restore_terminal(kb: bool) {
     if kb {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, crossterm::style::Print(theme::RESET_CURSOR));
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste, DisableFocusChange, crossterm::style::Print(theme::RESET_CURSOR));
     ratatui::restore();
 }
 
@@ -151,6 +158,9 @@ async fn main() -> Result<()> {
     }
     let cfg = Config::load(args.config)?;
     let cwd = std::env::current_dir()?;
+    if let Some(ids) = args.background {
+        return background::run(cfg, ids).await;
+    }
     if let Some(prompt) = args.print {
         let ok = print::run(cfg, cwd, args.opts.model, prompt, args.auto).await?;
         std::process::exit(if ok { 0 } else { 1 });
@@ -158,7 +168,8 @@ async fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let kb = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    // Focus events: coming back to this window reads what other windows wrote.
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
     if kb {
         execute!(
             stdout(),
@@ -174,7 +185,47 @@ async fn main() -> Result<()> {
     let app = App::new(cfg, cwd, args.opts);
     let res = app::run(&mut terminal, app).await;
     restore_terminal(kb);
-    res
+    let (left, stopped) = res?;
+    if let Some(text) = goodbye(left, stopped) {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+/// What synapsis says on quit when agents were working.
+fn goodbye(left: usize, stopped: usize) -> Option<String> {
+    let mut lines = Vec::new();
+    if left > 0 {
+        lines.push(if left == 1 {
+            t("◆ synapsis sigue trabajando con 1 agente en segundo plano.", "◆ synapsis keeps working with 1 agent in the background.").to_string()
+        } else {
+            tr!("◆ synapsis sigue trabajando con {left} agentes en segundo plano.", "◆ synapsis keeps working with {left} agents in the background.")
+        });
+        lines.push(t(
+            "  Se cerrará por completo cuando terminen. Para ver cómo van:",
+            "  It will close completely when they finish. To see how they are doing:",
+        ).into());
+        lines.push(String::new());
+        lines.push("    syn --resume".into());
+        lines.push(String::new());
+    }
+    if stopped > 0 {
+        lines.push(tr!(
+            "  {stopped} agente(s) se detuvieron: solo siguen en segundo plano los que están en modo Auto.",
+            "  {stopped} agent(s) were stopped: only those in Auto mode go on in the background."
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod goodbye_tests {
+    #[test]
+    fn goodbye() {
+        assert_eq!(super::goodbye(0, 0), None);
+        let text = super::goodbye(2, 1).unwrap();
+        assert!(text.contains("2 agentes en segundo plano") && text.contains("syn --resume") && text.contains("modo Auto"), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -233,7 +284,7 @@ mod live_tests {
             session: "t".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
             system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
             messages: vec![Message::user("Create a file named hello.txt containing exactly the text: hola mundo. Then confirm with bash `cat hello.txt`.")],
-            cwd: dir.clone(), max_steps: 8, perms, web: None, explore: None, tx,
+            cwd: dir.clone(), max_steps: 8, perms, web: None, explore: None, queue: Default::default(), tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         while let Some(AppEvent::Run { ev, .. }) = rx.recv().await {
@@ -267,7 +318,7 @@ mod live_tests {
             session: "p".into(), run: 1, client: client("ollama"), model, mode: Mode::Agent,
             system: crate::agent::system_prompt(Mode::Agent, &cfg, &dir),
             messages: vec![msg], cwd: dir.clone(), max_steps: 8,
-            perms: Arc::new(Mutex::new(Perms { mode: AgentMode::Plan, ..Default::default() })), web: None, explore: None, tx,
+            perms: Arc::new(Mutex::new(Perms { mode: AgentMode::Plan, ..Default::default() })), web: None, explore: None, queue: Default::default(), tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         let mut answer = String::new();
@@ -405,7 +456,7 @@ mod live_tests {
         let ctx = RunCtx {
             session: "w".into(), run: 1, client: client("ollama"), model, mode: Mode::Chat,
             system: None, messages: vec![msg], cwd: std::env::temp_dir(), max_steps: 8,
-            perms: Default::default(), web: Some(Default::default()), explore: None, tx,
+            perms: Default::default(), web: Some(Default::default()), explore: None, queue: Default::default(), tx,
         };
         tokio::spawn(crate::agent::run(ctx));
         let mut answer = String::new();

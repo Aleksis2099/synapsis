@@ -217,7 +217,7 @@ la lista.
 | Ctrl+Q | Salir |
 
 Al escribir `/` aparece un menú con todos los comandos y tus skills: `/new`, `/resume`, `/model`,
-`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/skills`, `/clear`, `/help`, `/quit`.
+`/connect`, `/chat`, `/agent`, `/plan`, `/auto`, `/rename`, `/title`, `/group`, `/web`, `/retry`, `/compact`, `/theme`, `/language`, `/cd`, `/init`, `/undo`, `/export`, `/btw`, `/skills`, `/clear`, `/help`, `/quit`.
 
 ## Idioma
 
@@ -247,6 +247,28 @@ de synapsis.
   synapsis espera y lo vuelve a intentar hasta 3 veces (2, 5 y 15 s).
 - **`/retry`** borra la última respuesta y la pide de nuevo. Puedes cambiar antes de modelo con
   `Ctrl+P`. En modo agente, lo que ya cambió en tus archivos no se deshace (para eso, `/undo`).
+
+## Borradores y exportar
+
+- **Cada chat tiene su propia barra de escribir.** Si escribes algo en un chat y cambias a otro, el
+  texto (y las imágenes pegadas) se queda en el primero: puedes redactar mensajes para varios chats a
+  la vez. En la lista, los chats con algo sin enviar dicen `✎ borrador`.
+- Los borradores se guardan en disco con el chat, así que no se pierden si synapsis se cierra.
+- **`/export`** (o `/exportar`) guarda el chat completo como Markdown en la carpeta de trabajo
+  (`chat-nombre-del-chat.md`; nunca sobrescribe uno anterior). Con `/export notas/chat.md` eliges el
+  archivo. Incluye tus mensajes, las respuestas, el razonamiento (plegado), las herramientas que usó
+  el agente y lo que devolvieron.
+
+## Varias ventanas
+
+Puedes tener synapsis abierto en varias terminales a la vez: todas usan los mismos chats.
+
+- Antes de usar un chat, cada ventana mira si otra lo cambió y lee la versión nueva. Al volver a una
+  ventana, aparecen los chats que otra creó y se van los que borró.
+- Al cerrar, una ventana solo guarda los chats que estaban trabajando en ella, así que nunca pone una
+  copia vieja encima de lo que escribiste en otra.
+- Mientras un agente trabaja en una ventana, en las demás ese chat dice `trabajando`, se actualiza solo
+  y no se puede escribir en él hasta que termine. **Esc** lo detiene desde cualquiera de ellas.
 
 ## Nombres de los chats
 
@@ -378,16 +400,50 @@ elige cuánto puede hacer el agente en ese chat:
 - El cambio se aplica al momento, aunque el agente esté trabajando. En ese caso `Tab` se salta
   *Auto*, para no activarlo de paso; usa `Ctrl+O` si lo quieres.
 - El modo no se guarda: al reabrir synapsis todos los chats empiezan en *Preguntar*.
+- **Mensajes en cola:** mientras el agente trabaja puedes seguir escribiendo. Enter pone tu mensaje
+  en cola (lo ves como `⏳ en cola: …`) y el agente lo lee en su siguiente paso, sin detener lo que
+  hace: sirve para corregirlo o añadir algo a mitad de una tarea. Si termina antes, responde a tu
+  mensaje justo después. Con Esc se detiene y los mensajes en cola se quedan en el chat.
+- **`/btw <pregunta>`** es una pregunta de paso: el modelo responde en un cuadro aparte usando lo que
+  hay en el chat, pero ni la pregunta ni la respuesta quedan en el chat, y el agente sigue con lo
+  suyo sin enterarse. Útil para «¿qué archivo estaba tocando?» o «¿qué significa ese error?».
+  Funciona también en modo chat.
 - **`/undo`** (o `/deshacer`) deja los archivos que el agente editó o creó en su último turno como
   estaban antes; repítelo para ir más atrás. No necesita git. Solo cubre `edit_file` y `write_file`:
   lo que haga con comandos (`bash`) no se deshace, y se olvida al cerrar synapsis.
 
 ### Lista de tareas y git
 
-- En tareas de 3 pasos o más, el agente lleva una **lista de tareas** (`todo`) que ves en el chat:
-  `☑ hecho`, `☐ pendiente`. Así no se pierde en tareas largas.
+- En tareas de 3 pasos o más, el agente lleva una **lista de tareas** (`todo`). Se ve en un **panel a
+  la derecha** que se actualiza mientras trabaja: lo hecho sale tachado (`☑`), lo siguiente resaltado
+  (`▸`) y lo pendiente con `☐`. El `✕` lo cierra hasta que el agente escriba una lista nueva. Si la
+  ventana es estrecha, la lista se ve dentro del chat.
 - Si la carpeta es un repositorio git, al empezar el chat el agente recibe la rama y un `git status`
   corto. Se toma una sola vez por chat, para que el modelo pueda reutilizar su caché.
+
+### Seguir trabajando al cerrar
+
+Si cierras synapsis (`Ctrl+Q`, `/salir`) mientras un agente en modo **Auto** trabaja, no se detiene:
+synapsis te devuelve la terminal con un mensaje como este, y el agente sigue en segundo plano.
+
+```
+◆ synapsis sigue trabajando con 2 agentes en segundo plano.
+  Se cerrará por completo cuando terminen. Para ver cómo van:
+
+    syn --resume
+```
+
+- Lo hace otro synapsis sin pantalla (`syn --background`), que continúa esos chats desde donde se
+  guardaron y **se cierra solo** cuando acaba el último. Mientras espera al modelo no gasta CPU.
+- Sigue aunque cierres la ventana de la terminal.
+- **Solo continúan los chats en modo Auto.** Los que piden permiso o hacen preguntas se detienen al
+  cerrar: en segundo plano nadie podría responderles y no terminarían nunca. Si un agente en Auto
+  pregunta algo con `ask_user`, la pregunta queda sin respuesta y decide él.
+- Si un comando estaba a medias al cerrar, se corta: el agente lo sabe y lo repite si hace falta.
+- Si vuelves a abrir synapsis mientras tanto, esos chats dicen `trabajando` y se actualizan solos; no
+  puedes escribir en ellos hasta que terminen, pero **Esc los detiene**. Para no gastar nada,
+  synapsis solo se despierta cuando hay algo que mostrar.
+- Lo que el agente cambie en segundo plano no entra en `/undo`.
 
 ### Subagente `explore`
 

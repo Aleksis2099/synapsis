@@ -123,6 +123,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         chat = rest;
     }
 
+    if let Some(w) = todo_width(app, chat) {
+        let [rest, panel] = Layout::horizontal([Constraint::Min(40), Constraint::Length(w)]).areas(chat);
+        draw_todo(f, app, panel);
+        chat = rest;
+    }
+
     let text_w = chat.width.saturating_sub(4).max(4) as usize;
     let rows = app.input.visual_rows(text_w).len() as u16;
     // A question or an approval takes the place of the input, like in Claude Code,
@@ -158,10 +164,78 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Modal::Rename(_) => draw_rename(f, app, area),
             Modal::Resume(_) => draw_resume(f, app, area),
             Modal::Theme => draw_theme(f, app, area),
+            Modal::Btw(_) => draw_btw(f, app, area),
             Modal::None => {}
         }
     }
     apply(f.buffer_mut(), app.theme);
+}
+
+// ── tasks panel ──────────────────────────────────────────────────────────────
+
+/// Width of the tasks panel, when the current chat has a `todo` list, it was not closed
+/// and there is room for it next to the chat.
+fn todo_width(app: &App, chat: Rect) -> Option<u16> {
+    let s = app.cur();
+    let (items, lists) = s.todo_list()?;
+    if s.rt.todo_closed == Some(lists) || chat.width < 90 {
+        return None;
+    }
+    let longest = items.iter().map(|(t, _)| str_w(t)).max().unwrap_or(0) as u16;
+    Some((longest + 6).clamp(24, 40).min(chat.width / 3))
+}
+
+/// The agent's checklist: done tasks crossed out, the next one highlighted.
+fn draw_todo(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some((items, _)) = app.cur().todo_list() else { return };
+    let done = items.iter().filter(|(_, d)| *d).count();
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(fg(BORDER))
+        .style(Style::default().bg(PANEL));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let width = inner.width.saturating_sub(4).max(4) as usize;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(t(" Tareas ", " Tasks "), bold(PURPLE)),
+            Span::styled(format!("{done}/{}", items.len()), fg(if done == items.len() { GREEN } else { DIM })),
+        ]),
+        Line::raw(""),
+    ];
+    let next = items.iter().position(|(_, d)| !d);
+    for (i, (task, is_done)) in items.iter().enumerate() {
+        let (mark, st) = if *is_done {
+            ("☑ ", fg(FAINT).add_modifier(Modifier::CROSSED_OUT))
+        } else if Some(i) == next {
+            ("▸ ", bold(FG))
+        } else {
+            ("☐ ", fg(FG))
+        };
+        let mark_st = if *is_done { fg(GREEN) } else if Some(i) == next { fg(YELLOW) } else { fg(DIM) };
+        let mut rows: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in task.split_whitespace() {
+            if !cur.is_empty() && str_w(&cur) + 1 + str_w(word) > width {
+                rows.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        rows.push(cur);
+        for (j, row) in rows.into_iter().enumerate() {
+            let lead = if j == 0 { Span::styled(format!(" {mark}"), mark_st) } else { Span::raw("   ") };
+            lines.push(Line::from(vec![lead, Span::styled(trunc(&row, width), st)]));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    // ✕ closes it until the agent writes a new list.
+    let x = Rect { x: inner.x + inner.width.saturating_sub(3), y: inner.y, width: 3, height: 1 };
+    let st = if hovered(app, x) { fg(RED).bg(HOVER) } else { fg(DIM) };
+    f.render_widget(Paragraph::new(Span::styled(" ✕ ", st)), x);
+    app.hits.push((x, Hit::CloseTodo));
 }
 
 // ── top bar ──────────────────────────────────────────────────────────────────
@@ -371,8 +445,12 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let when = when(s);
         let model = s.model.rsplit('/').next().unwrap_or(&s.model);
+        // Marks: working in another synapsis (a window or the background one), and a draft not sent yet (not for the open chat).
+        // First, so a narrow panel still shows them.
+        let in_bg = if s.rt.background { t("trabajando · ", "working · ") } else { "" };
+        let draft = if !selected && !s.draft.trim().is_empty() { t("✎ borrador · ", "✎ draft · ") } else { "" };
         let l2 = Line::from(Span::styled(
-            trunc(&format!("   {} · {} · {}", when, s.mode.label().to_lowercase(), model), w),
+            trunc(&format!("   {in_bg}{draft}{} · {} · {}", when, s.mode.label().to_lowercase(), model), w),
             fg(DIM),
         ));
         f.render_widget(
@@ -923,6 +1001,15 @@ fn render_streaming(s: &Session, width: usize, spinner: usize) -> Option<Rendere
         l.push(Span::styled(tr!("{spin} pensando…", "{spin} thinking…"), italic(DIM)));
         r.push(Line::from(l));
     }
+    // Messages waiting for the agent's next step.
+    for m in s.rt.queue.lock().unwrap().iter() {
+        let mut l = g.clone();
+        l.push(Span::styled(t("  ⏳ en cola: ", "  ⏳ queued: "), fg(CYAN)));
+        let used = spans_w(&l);
+        let first = m.content.lines().next().unwrap_or_default();
+        l.push(Span::styled(trunc(first, width.saturating_sub(used)), fg(FG)));
+        r.push(Line::from(l));
+    }
     Some(r)
 }
 
@@ -1338,7 +1425,10 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         None => {
             let hint = if s.busy() {
-                t(" Esc detener · Ctrl+N otro chat mientras tanto · F1 ayuda", " Esc stop · Ctrl+N another chat meanwhile · F1 help")
+                t(
+                    " Enter pone en cola · /btw pregunta de paso · Esc detener · Ctrl+N otro chat · F1 ayuda",
+                    " Enter queues · /btw side question · Esc stop · Ctrl+N another chat · F1 help",
+                )
             } else {
                 t(
                     " / comandos · ! shell · ⇧Tab chat/agente · Tab permisos · Ctrl+P modelo · Ctrl+N nuevo · F2 renombrar · F1 ayuda · Ctrl+Q salir",
@@ -1821,6 +1911,8 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         (t("!comando", "!command"), t("Ejecutar en la shell (también con sudo)", "Run in the shell (sudo too)")),
         (t("@archivo", "@file"), t("Etiquetar un archivo o carpeta (va su contenido)", "Tag a file or folder (its content goes along)")),
         (t("/web <pregunta>", "/web <question>"), t("Buscar en internet en ese mensaje", "Search the internet for that message")),
+        (t("/btw <pregunta>", "/btw <question>"), t("Pregunta de paso: no queda en el chat ni interrumpe", "Side question: not kept in the chat, doesn't interrupt")),
+        (t("Enter mientras trabaja", "Enter while it works"), t("Poner un mensaje en cola: el agente lo lee en su siguiente paso", "Queue a message: the agent reads it at its next step")),
         ("Esc · Ctrl+C", t("Detener la respuesta o el comando", "Stop the answer or the command")),
         ("Ctrl+Y", t("Copiar la última respuesta", "Copy the last answer")),
         ("Ctrl+V · Alt+V", t("Pegar imagen o texto (en Windows, Alt+V)", "Paste an image or text (on Windows, Alt+V)")),
@@ -1879,6 +1971,44 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ── /btw ─────────────────────────────────────────────────────────────────────
+
+/// A side question and its answer, over the chat; it never becomes part of it.
+fn draw_btw(f: &mut Frame, app: &mut App, area: Rect) {
+    let Modal::Btw(b) = &app.modal else { return };
+    let rect = centered(area, (area.width * 7 / 10).max(50), (area.height * 6 / 10).max(12));
+    app.hits.push((area, Hit::CloseModal));
+    app.hits.push((rect, Hit::ModalBody));
+    f.render_widget(Clear, rect);
+    let block = modal_block(t("Pregunta de paso (/btw)", "Side question (/btw)"), CYAN).title_bottom(
+        Line::from(Span::styled(
+            t(" ↑↓ desplazar · Ctrl+Y copiar · otra tecla cierra · no queda en el chat ", " ↑↓ scroll · Ctrl+Y copy · any other key closes · not kept in the chat "),
+            fg(DIM),
+        ))
+        .right_aligned(),
+    );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let w = inner.width.saturating_sub(2).max(10) as usize;
+    let mut out = Rendered::default();
+    markdown::plain(&b.question, w, &[Span::styled(" › ", bold(CYAN))], bold(FG), &mut out);
+    out.push(Line::raw(""));
+    match &b.answer {
+        None => out.push(Line::from(Span::styled(
+            tr!(" {} pensando…", " {} thinking…", SPINNER[app.spinner % SPINNER.len()]),
+            fg(DIM),
+        ))),
+        Some(Ok(a)) => markdown::render(a, w, &[Span::raw(" ")], fg(FG), &mut out),
+        Some(Err(e)) => out.push(Line::from(Span::styled(tr!(" No se pudo responder: {e}", " Could not answer: {e}"), fg(RED)))),
+    }
+    let max = (out.lines.len() as u16).saturating_sub(inner.height);
+    let scroll = b.scroll.min(max);
+    if let Modal::Btw(b) = &mut app.modal {
+        b.scroll = scroll;
+    }
+    f.render_widget(Paragraph::new(out.lines).scroll((scroll, 0)), inner);
 }
 
 // ── /connect wizard ──────────────────────────────────────────────────────────
